@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gemini Desktop Tools</title>
+<script src="_magpie/bridge.js"></script>
+<style>
+  :root {
+    --bg: #f6f3ec;
+    --card: #ffffff;
+    --ink: #111827;
+    --muted: #4b5563;
+    --border: #111827;
+    --accent: #0ea5e9;
+    --ok: #10b981;
+    --hi: #fde047;
+    --code-bg: #0f172a;
+    --code-fg: #e2e8f0;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0d1117;
+      --card: #161b22;
+      --ink: #f3f4f6;
+      --muted: #9ca3af;
+      --border: #30363d;
+      --accent: #38bdf8;
+      --ok: #34d399;
+      --hi: #facc15;
+      --code-bg: #090d14;
+      --code-fg: #e2e8f0;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 24px;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif;
+    line-height: 1.6;
+  }
+  .wrap { max-width: 920px; margin: 0 auto; display: grid; gap: 18px; }
+  .hero {
+    background: var(--card);
+    border: 2px solid var(--border);
+    border-radius: 16px;
+    padding: 22px 24px;
+    box-shadow: 4px 4px 0 var(--border);
+  }
+  .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+  .pill {
+    font-size: 12px;
+    font-weight: 700;
+    padding: 4px 11px;
+    border-radius: 999px;
+    border: 1.5px solid var(--border);
+    background: var(--card);
+  }
+  .pill.ok { background: rgba(16,185,129,0.16); border-color: var(--ok); color: var(--ok); }
+  .pill.hi { background: var(--hi); color: #111827; border-color: #111827; }
+  h1 { margin: 0 0 8px; font-size: 22px; }
+  .sub { margin: 0; color: var(--muted); font-size: 14.5px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
+  .card {
+    background: var(--card);
+    border: 1.5px solid var(--border);
+    border-radius: 14px;
+    padding: 18px;
+  }
+  .card h2 { margin: 0 0 10px; font-size: 16px; }
+  .tool-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; font-size: 13.5px; }
+  .tool-list code {
+    background: rgba(56,189,248,0.14);
+    color: var(--accent);
+    padding: 2px 6px;
+    border-radius: 6px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12.5px;
+  }
+  .cmd-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    background: var(--code-bg);
+    color: var(--code-fg);
+    border-radius: 10px;
+    padding: 10px 12px;
+    margin-bottom: 10px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12.5px;
+  }
+  .cmd-row:last-child { margin-bottom: 0; }
+  .copy-btn {
+    min-height: 36px;
+    min-width: 72px;
+    border: 1.5px solid var(--accent);
+    background: rgba(56,189,248,0.14);
+    color: #fff;
+    border-radius: 8px;
+    font-weight: 700;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .copy-btn:hover { background: var(--accent); color: #0f172a; }
+  .lang-btn {
+    float: right;
+    min-height: 34px;
+    padding: 4px 12px;
+    border-radius: 8px;
+    border: 1.5px solid var(--border);
+    background: var(--card);
+    color: var(--ink);
+    font-weight: 600;
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <section class="hero">
+    <button type="button" class="lang-btn" id="langBtn">EN / 中文</button>
+    <div class="badges">
+      <span class="pill ok" data-zh="✓ 零反代 · 零 Cookie · 零 Chrome CDP" data-en="✓ Zero Proxy · Zero Cookies · Zero CDP">✓ 零反代 · 零 Cookie · 零 Chrome CDP</span>
+      <span class="pill hi" data-zh="macOS AXUIElement + Windows UIAutomation" data-en="macOS AXUIElement + Windows UIAutomation">macOS AXUIElement + Windows UIAutomation</span>
+      <span class="pill" data-zh="4 槽异步 · 全媒体 · 10 万文件自愈" data-en="4-Slot Async · All-Media · 100k Auto-Heal">4 槽异步 · 全媒体 · 10 万文件自愈</span>
+    </div>
+    <h1 data-zh="Gemini 桌面算力工具（Magpie MCP 工具插件）" data-en="Gemini Desktop Tools (Magpie MCP Tools Plugin)">Gemini 桌面算力工具（Magpie MCP 工具插件）</h1>
+    <p class="sub" data-zh="把本机官方 Google Gemini 桌面端（Gemini.app / Gemini.exe 任务模式）接入 Magpie 统一 MCP 工具池，让 Claude Code、Codex、OpenCode、Antigravity 等任意 Agent 直接把重活、2K 生图、配乐与长 PDF 外包给独立额度。" data-en="Connect your local official Google Gemini Desktop App (Task Mode) to Magpie's unified MCP tools gateway so Claude Code, Codex, OpenCode, and Antigravity can offload heavy work, 2K image gen, Lyria 3.5 music, and PDFs to your separate Gemini App quota.">把本机官方 Google Gemini 桌面端（Gemini.app / Gemini.exe 任务模式）接入 Magpie 统一 MCP 工具池，让 Claude Code、Codex、OpenCode、Antigravity 等任意 Agent 直接把重活、2K 生图、配乐与长 PDF 外包给独立额度。</p>
+  </section>
+
+  <div class="grid">
+    <section class="card">
+      <h2 data-zh="已注入全部 Agent 的 7 个 MCP 工具" data-en="7 MCP Tools Available to Every Agent">已注入全部 Agent 的 7 个 MCP 工具</h2>
+      <ul class="tool-list">
+        <li><code>gemini_desktop_dispatch_async</code> — <span data-zh="非阻塞 4 槽并发派单（<50ms 返回 job_id）" data-en="Non-blocking 4-slot async dispatch (<50ms)">非阻塞 4 槽并发派单（&lt;50ms 返回 job_id）</span></li>
+        <li><code>gemini_desktop_collect</code> — <span data-zh="查看进度或收取异步任务成品" data-en="Check progress or collect async deliverables">查看进度或收取异步任务成品</span></li>
+        <li><code>gemini_desktop_dispatch</code> — <span data-zh="同步派单（支持 Nano Banana / Lyria / TTS 外脑档案）" data-en="Synchronous dispatch with .ga-brain profiles">同步派单（支持 Nano Banana / Lyria / TTS 外脑档案）</span></li>
+        <li><code>gemini_desktop_status</code> — <span data-zh="实时 4 槽水位与原生驱动体检" data-en="Live 4-slot occupancy & helper status">实时 4 槽水位与原生驱动体检</span></li>
+        <li><code>gemini_desktop_stats</code> — <span data-zh="近 7 天省流战报与 10 万文件水位" data-en="7-day offload telemetry & 100k file guard">近 7 天省流战报与 10 万文件水位</span></li>
+        <li><code>gemini_desktop_heal</code> — <span data-zh="死锁清理 + 自动点 100k 弹窗 + 按最久未动清纯缓存" data-en="Reap dead locks, dismiss 100k popup & prune old caches">死锁清理 + 自动点 100k 弹窗 + 按最久未动清纯缓存</span></li>
+        <li><code>gemini_desktop_doctor</code> — <span data-zh="零额度体检并一键编译原生驱动" data-en="Zero-quota check & auto-compile native helper">零额度体检并一键编译原生驱动</span></li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2 data-zh="30 秒快捷命令（点击一键复制）" data-en="30-Second Quick Commands (1-Click Copy)">30 秒快捷命令（点击一键复制）</h2>
+      <div class="cmd-row">
+        <span>npx magpie-gemini-desktop doctor --compile</span>
+        <button type="button" class="copy-btn" data-copy="npx magpie-gemini-desktop doctor --compile">复制</button>
+      </div>
+      <div class="cmd-row">
+        <span>npx magpie-gemini-desktop stats</span>
+        <button type="button" class="copy-btn" data-copy="npx magpie-gemini-desktop stats">复制</button>
+      </div>
+      <div class="cmd-row">
+        <span>npx magpie-gemini-desktop clean-cache --dry-run</span>
+        <button type="button" class="copy-btn" data-copy="npx magpie-gemini-desktop clean-cache --dry-run">复制</button>
+      </div>
+      <div class="cmd-row">
+        <span>npx magpie-gemini-desktop heal</span>
+        <button type="button" class="copy-btn" data-copy="npx magpie-gemini-desktop heal">复制</button>
+      </div>
+    </section>
+  </div>
+</div>
+<script>
+  let lang = (navigator.language || "zh").toLowerCase().startsWith("zh") ? "zh" : "en"
+  function applyLang() {
+    document.querySelectorAll("[data-zh]").forEach((el) => {
+      el.textContent = el.getAttribute("data-" + lang)
+    })
+    document.querySelectorAll(".copy-btn").forEach((btn) => {
+      btn.textContent = lang === "zh" ? "复制" : "Copy"
+    })
+  }
+  document.getElementById("langBtn").addEventListener("click", () => {
+    lang = lang === "zh" ? "en" : "zh"
+    applyLang()
+  })
+  document.querySelectorAll(".copy-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const txt = btn.getAttribute("data-copy")
+      let copied = false
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(txt)
+          copied = true
+        }
+      } catch {}
+      if (!copied) {
+        try {
+          const ta = document.createElement("textarea")
+          ta.value = txt
+          ta.style.position = "fixed"
+          ta.style.opacity = "0"
+          document.body.appendChild(ta)
+          ta.select()
+          copied = document.execCommand("copy")
+          document.body.removeChild(ta)
+        } catch {}
+      }
+      if (copied) {
+        btn.textContent = lang === "zh" ? "已复制 ✓" : "Copied ✓"
+        setTimeout(() => { btn.textContent = lang === "zh" ? "复制" : "Copy" }, 1400)
+      }
+    })
+  })
+  applyLang()
+</script>
+</body>
+</html>

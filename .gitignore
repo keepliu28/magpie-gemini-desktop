@@ -1,0 +1,10 @@
+node_modules/
+core/gemini-ax-helper
+core/gemini-uia-helper.exe
+core/*.tmp*
+__pycache__/
+*.pyc
+.DS_Store
+.gemini-task/
+*.tgz
+coverage/

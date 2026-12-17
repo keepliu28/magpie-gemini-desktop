@@ -1,0 +1,41 @@
+[简体中文](README.md) | **English**
+
+# ⚡ magpie-gemini-desktop — Gemini Desktop Tools for Magpie
+
+> **Let every AI agent connected to [Magpie](https://github.com/yetone/magpie) (Claude Code, Codex, OpenCode, Antigravity, Cursor, etc.) offload heavy coding audits, research, Nano Banana 2K image generation, Lyria 3.5 music, native TTS, and multimodal PDF review to your local official Google Gemini Desktop App (`Gemini.app` / `Gemini.exe`).**
+>
+> **NOT a reverse proxy**: zero cookie extraction, zero OAuth token capture, zero private API replay, zero Chrome CDP, zero Cloudflare tunnels, and zero local OpenAI/Anthropic model proxy endpoints.
+
+## How This Differs from Existing Gemini Plugins
+
+Unlike `@magpie-community/opencode-gemini-web-auth` (`gemini-web`), `gemini-mcp-bridge`, and `@arnoldluo/gemini-web-mcp` (all of which target `gemini.google.com` via cookies or Chrome CDP as model providers):
+
+1. **Native Official Desktop Client Only**: Automates Google's official `Gemini.app` on macOS (`AXUIElement`) and `Gemini.exe` on Windows 10/11 (`UIAutomation`) in Task Mode.
+2. **Tools Plugin (`kind: "tools"`), Not a Reverse Proxy**: Exposes 7 MCP tools through Magpie's `/mcp/magpie/tools` gateway instead of turning a consumer subscription into a high-frequency `/v1/chat/completions` API relay.
+3. **True Local Workspace + All-Media Offload**: Direct local folder read/write without public `trycloudflare.com` tunnels, 4-slot async dispatch, `.ga-brain` shared taste profiles, Nano Banana 2048px (`image_gen`), Lyria 3.5 (`music_gen`), and native TTS.
+4. **Built-in 100k-File Cache Guard & Self-Healing**: Automatically prunes oldest inactive regenerable caches (`node_modules`, `.next`, `__pycache__`, `target`) above 85,000 files down to 68,000 while strictly protecting source code, `.git`, `.venv`, active workspaces, and live OS processes; auto-dismisses the 100k backup limit dialog and retries Exit Code 13 cleanly.
+5. **Cross-Platform macOS + Windows 10/11**: Zero Visual Studio or .NET SDK required on Windows (compiles `uia_helper.cs` in ~1s using built-in `.NET Framework csc.exe`).
+
+## Quick Start
+
+```bash
+# Install in Magpie
+magpie plugin add magpie-gemini-desktop
+
+# Verify environment & compile native OS helper
+npx magpie-gemini-desktop doctor --compile
+```
+
+## Exposed MCP Tools
+
+- `gemini_desktop_dispatch_async` — Non-blocking 4-slot async dispatch (`<50ms` return with `job_id`).
+- `gemini_desktop_collect` — Inspect progress or collect completed `result.md` deliverables.
+- `gemini_desktop_dispatch` — Synchronous dispatch with optional `.ga-brain` profiles (`image`, `media`, `ui`, `research`, `audit`, `code`) and `heavy` deep-thinking mode.
+- `gemini_desktop_status` — Live 4-slot pool occupancy & helper status.
+- `gemini_desktop_stats` — 7-day offload telemetry, estimated tokens saved, and 100k file guard status.
+- `gemini_desktop_heal` — Reap dead-PID locks, dismiss 100k backup prompt, unpause stale circuit breakers, and prune oldest inactive caches.
+- `gemini_desktop_doctor` — Zero-quota diagnostics and automatic helper compilation.
+
+## License & Attribution
+
+MIT License. Built on [Antigravity Turbo](https://github.com/keepliu28/antigravity-turbo) (MIT) and [hejingzhouai/geminidock](https://github.com/hejingzhouai/geminidock) (MIT). See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
