@@ -1,16 +1,13 @@
 #!/usr/bin/env node
 import {
-  CORE_DIR,
-  ensureHelperBinary,
+  connectFolder,
   getPoolStatus,
   getStats,
   runAutoHeal,
   runCacheCleaner,
   runDoctor,
-  runPythonScript,
 } from "../lib/runtime.mjs"
 import { runGuidedOnboarding } from "../lib/onboarding.mjs"
-import path from "node:path"
 
 const [, , cmd = "help", ...rest] = process.argv
 
@@ -97,15 +94,8 @@ if (cmd === "connect") {
     console.error("Missing --dir <path>")
     process.exit(2)
   }
-  const helper = ensureHelperBinary({ compile: true })
-  if (!helper.ok) {
-    console.error(helper.error)
-    process.exit(1)
-  }
-  const r = await runPythonScript(path.join(CORE_DIR, "gemini-app-run"), ["connect-folder", "--dir", targetDir], {
-    timeoutMs: 60000,
-  })
-  console.log((r.stdout || r.stderr).trim())
+  const r = await connectFolder({ dir: targetDir })
+  console.log(JSON.stringify(r, null, 2))
   process.exit(r.ok ? 0 : r.code || 1)
 }
 

@@ -14,7 +14,7 @@ Unlike `@magpie-community/opencode-gemini-web-auth` (`gemini-web`), `gemini-mcp-
 2. **Tools Plugin (`kind: "tools"`), Not a Reverse Proxy**: Exposes 8 MCP tools through Magpie's `/mcp/magpie/tools` gateway instead of turning a consumer subscription into a high-frequency `/v1/chat/completions` API relay.
 3. **True Local Workspace + All-Media Offload**: Direct local folder read/write without public `trycloudflare.com` tunnels, 4-slot async dispatch, `.ga-brain` shared taste profiles, Nano Banana 2048px (`image_gen`), Lyria 3.5 (`music_gen`), and native TTS.
 4. **Built-in 100k-File Cache Guard & Self-Healing**: Automatically prunes oldest inactive regenerable caches (`node_modules`, `.next`, `__pycache__`, `target`) above 85,000 files down to 68,000 while strictly protecting source code, `.git`, `.venv`, active workspaces, and live OS processes; auto-dismisses the 100k backup limit dialog and retries Exit Code 13 cleanly.
-5. **Cross-Platform macOS + Windows 10/11**: Zero Visual Studio or .NET SDK required on Windows (compiles `uia_helper.cs` in ~1s using built-in `.NET Framework csc.exe`).
+5. **Cross-Platform macOS + Windows 10/11 (Zero Python Required)**: Pure Node/Bun runtime + native OS helpers — zero Python, zero Visual Studio, and zero .NET SDK required on Windows (compiles `uia_helper.cs` in ~1s using built-in `.NET Framework csc.exe`).
 
 ## Quick Start (Fresh Machine Auto-Onboarding)
 
@@ -29,9 +29,9 @@ npx magpie-gemini-desktop setup
 claude mcp add --transport http magpie http://127.0.0.1:3425/mcp/magpie/tools
 ```
 
-> **Fresh Machine Notes**:
-> - **macOS**: If Xcode CLT (`swiftc`/`python3`) is missing, `setup` triggers `xcode-select --install`; if `Magpie.app` is not yet approved in Accessibility (and no shared resident daemon is running), `setup` opens **System Settings → Privacy & Security → Accessibility** and reveals `Magpie.app` in Finder for one-click approval.
-> - **Windows 10/11**: If Python 3 is not installed yet, `setup` opens the official Python download page with a `winget install Python.Python.3.12` prompt. Native `gemini-uia-helper.exe` compiles automatically via built-in `.NET Framework csc.exe` (zero Visual Studio / .NET SDK required).
+> **Fresh Machine Notes (Zero Python Required)**:
+> - **macOS**: If Xcode CLT (`swiftc`) is missing, `setup` triggers `xcode-select --install`; if `Magpie.app` is not yet approved in Accessibility (and no shared resident daemon is running), `setup` opens **System Settings → Privacy & Security → Accessibility** and reveals `Magpie.app` in Finder for one-click approval.
+> - **Windows 10/11**: **Zero external dependencies** — no Python, no Visual Studio, no .NET SDK. Native `gemini-uia-helper.exe` compiles automatically in ~1s via built-in `.NET Framework csc.exe`.
 
 ## Exposed MCP Tools (8)
 

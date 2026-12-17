@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import test from "node:test"
@@ -16,10 +16,10 @@ import {
   getStats,
   parseTrailingJson,
   PKG_ROOT,
-  resolvePythonBin,
   runDoctor,
   upsertJobRecord,
 } from "../lib/runtime.mjs"
+import { ensureMountUnderLimit } from "../lib/cache-guard.mjs"
 import { isInteractiveDesktopEnv, planOnboardingActions } from "../lib/onboarding.mjs"
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -116,13 +116,55 @@ test(".ga-brain profile pointer injection and [重] heavy prefix", () => {
   }
 })
 
-test("Cross-platform Python core scripts compile cleanly with py_compile", () => {
-  const py = resolvePythonBin()
-  const scripts = ["platform_utils.py", "run_status.py", "cache_cleaner.py", "auto_heal.py", "gemini-app-run"]
-  for (const s of scripts) {
-    const full = path.join(CORE_DIR, s)
-    assert.ok(existsSync(full), `missing core/${s}`)
-    execFileSync(py, ["-m", "py_compile", full], { encoding: "utf8", timeout: 15000 })
+test("Zero-Python native runtime & pure-Node 100k cache guard pruning/protection", () => {
+  const coreFiles = readdirSync(CORE_DIR).sort()
+  assert.deepEqual(coreFiles, ["ax_helper.swift", "uia_helper.cs"], "core/ must contain ONLY native Swift & C# sources (zero Python)")
+
+  const scratch = mkdtempSync(path.join(os.tmpdir(), "mgd-cache-"))
+  const stateDir = path.join(scratch, "state")
+  const mountDir = path.join(scratch, "mount")
+  const oldProj = path.join(mountDir, "old-proj")
+  const activeProj = path.join(mountDir, "active-proj")
+  const keepProj = path.join(mountDir, "keep-proj")
+  mkdirSync(path.join(oldProj, "node_modules"), { recursive: true })
+  mkdirSync(path.join(activeProj, "node_modules"), { recursive: true })
+  mkdirSync(path.join(keepProj, "node_modules"), { recursive: true })
+  writeFileSync(path.join(oldProj, "package.json"), "{}\n")
+  writeFileSync(path.join(activeProj, "package.json"), "{}\n")
+  writeFileSync(path.join(keepProj, "package.json"), "{}\n")
+  writeFileSync(path.join(keepProj, ".keep-cache"), "")
+
+  const oldDate = new Date(Date.now() - 10 * 86400 * 1000)
+  for (let i = 0; i < 60; i += 1) {
+    const f1 = path.join(oldProj, "node_modules", `f${i}.js`)
+    const f2 = path.join(activeProj, "node_modules", `f${i}.js`)
+    const f3 = path.join(keepProj, "node_modules", `f${i}.js`)
+    writeFileSync(f1, "x")
+    writeFileSync(f2, "x")
+    writeFileSync(f3, "x")
+    utimesSync(f1, oldDate, oldDate)
+    utimesSync(f3, oldDate, oldDate)
+  }
+  utimesSync(path.join(oldProj, "package.json"), oldDate, oldDate)
+  utimesSync(path.join(oldProj, "node_modules"), oldDate, oldDate)
+
+  try {
+    const res = ensureMountUnderLimit(mountDir, {
+      activeDir: activeProj,
+      mounts: [mountDir],
+      highWater: 100,
+      lowWater: 80,
+      forceScan: true,
+      checkProcesses: false,
+      stateDir,
+    })
+    assert.equal(res.action, "pruned")
+    assert.equal(existsSync(path.join(oldProj, "node_modules")), false, "oldest inactive node_modules must be pruned")
+    assert.equal(existsSync(path.join(oldProj, "package.json")), true, "source/manifest files must NEVER be pruned")
+    assert.equal(existsSync(path.join(activeProj, "node_modules")), true, "active workspace must be protected")
+    assert.equal(existsSync(path.join(keepProj, "node_modules")), true, ".keep-cache marker must be protected")
+  } finally {
+    rmSync(scratch, { recursive: true, force: true })
   }
 })
 
@@ -218,48 +260,45 @@ test("pool-status --json returns structured JSON and dispatchSync/dispatchAsync 
   mkdirSync(stateDir, { recursive: true })
   mkdirSync(workDir, { recursive: true })
 
-  const mockHelper = path.join(scratch, "mock-helper.py")
-  const py = resolvePythonBin()
+  const mockHelper = path.join(scratch, "mock-helper.mjs")
   writeFileSync(
     mockHelper,
-    `#!${py}
-import json, os, re, sys
-from pathlib import Path
+    `import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
+import path from "node:path"
 
-args = sys.argv[1:]
-cmd = args[0] if args else ""
+const args = process.argv.slice(2)
+const cmd = args[0] || ""
+const getArg = (flag) => {
+  const idx = args.indexOf(flag)
+  return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : ""
+}
 
-def get_arg(flag):
-    if flag in args:
-        idx = args.index(flag)
-        if idx + 1 < len(args):
-            return args[idx + 1]
-    return ""
-
-if cmd == "resolve-mount":
-    d = get_arg("--dir")
-    print(json.dumps({"ok": True, "folder_mode": "exact", "mount_dir": d, "connected_folders": [d]}))
-elif cmd == "dispatch":
-    d = get_arg("--dir")
-    prompt = get_arg("--prompt")
-    if not prompt:
-        pf = get_arg("--prompt-file")
-        if pf and os.path.isfile(pf):
-            prompt = Path(pf).read_text(encoding="utf-8", errors="replace")
-    m = re.search(r"\\.gemini-task[/\\\\]([^/\\\\\\s]+)[/\\\\]result\\.md", prompt)
-    task_dir = Path(d) / ".gemini-task" / m.group(1) if m else sorted((Path(d) / ".gemini-task").iterdir())[-1]
-    (task_dir / "result.md").write_text("状态: ok\\n结论: mock verified\\nDONE\\n", encoding="utf-8")
-    print(json.dumps({"ok": True, "conv_id": "mock-conv-001", "mount_dir": d, "folder_mode": "exact", "dispatch_mode": "reuse"}))
-elif cmd == "conv-status":
-    print(json.dumps({"ok": True, "conv_found": True, "in_progress": False, "needs_attention": False}))
-elif cmd == "check":
-    print(json.dumps({"ok": True, "trusted": True, "gemini_running": True}))
-else:
-    print(json.dumps({"ok": True}))
+if (cmd === "resolve-mount") {
+  const d = getArg("--dir")
+  console.log(JSON.stringify({ ok: true, folder_mode: "exact", mount_dir: d, connected_folders: [d], active_user_alias: "user1" }))
+} else if (cmd === "dispatch") {
+  const d = getArg("--dir")
+  let prompt = getArg("--prompt")
+  if (!prompt) {
+    const pf = getArg("--prompt-file")
+    if (pf && existsSync(pf)) prompt = readFileSync(pf, "utf8")
+  }
+  const m = prompt.match(/\\.gemini-task[/\\\\]([^/\\\\\\s]+)[/\\\\]result\\.md/)
+  const taskDir = m
+    ? path.join(d, ".gemini-task", m[1])
+    : path.join(d, ".gemini-task", readdirSync(path.join(d, ".gemini-task")).sort().pop())
+  writeFileSync(path.join(taskDir, "result.md"), "状态: ok\\n结论: mock verified\\nDONE\\n", "utf8")
+  console.log(JSON.stringify({ ok: true, conv_id: "mock-conv-001", mount_dir: d, folder_mode: "exact", dispatch_mode: "reuse", active_user_alias: "user1" }))
+} else if (cmd === "conv-status") {
+  console.log(JSON.stringify({ ok: true, conv_found: true, in_progress: false, needs_attention: false }))
+} else if (cmd === "check") {
+  console.log(JSON.stringify({ ok: true, trusted: true, gemini_running: true, active_user_alias: "user1" }))
+} else {
+  console.log(JSON.stringify({ ok: true }))
+}
 `,
     "utf8"
   )
-  if (process.platform !== "win32") chmodSync(mockHelper, 0o755)
 
   const prevStateDir = process.env.GEMINI_APP_RUN_STATE_DIR
   const prevHelperBin = process.env.GEMINI_APP_RUN_HELPER_BIN
@@ -335,25 +374,19 @@ test("Onboarding anti-popup CI/test guard and macOS/Windows action planner", () 
   assert.equal(macViaDaemon.length, 0)
 
   const winMissingApp = planOnboardingActions(
-    { python_ok: true, helper_ready: true, gemini_desktop_installed: false, gemini_running: false, accessibility_trusted: true, connected_folders: [] },
+    { helper_ready: true, gemini_desktop_installed: false, gemini_running: false, accessibility_trusted: true, connected_folders: [] },
     { platform: "win32" }
   )
   assert.deepEqual(winMissingApp.map((a) => a.id), ["open_gemini_download"])
 
-  const winMissingPy = planOnboardingActions(
-    { python_ok: false, helper_ready: true, gemini_desktop_installed: false, gemini_running: false, accessibility_trusted: true, connected_folders: [] },
-    { platform: "win32" }
-  )
-  assert.deepEqual(winMissingPy.map((a) => a.id), ["install_windows_python", "open_gemini_download"])
-
   const macMissingClt = planOnboardingActions(
-    { python_ok: true, helper_ready: false, gemini_desktop_installed: true, gemini_running: true, accessibility_trusted: true, connected_folders: ["/work"] },
+    { helper_ready: false, gemini_desktop_installed: true, gemini_running: true, accessibility_trusted: true, connected_folders: ["/work"] },
     { platform: "darwin" }
   )
   assert.deepEqual(macMissingClt.map((a) => a.id), ["install_macos_clt"])
 
   const winNeedsFolder = planOnboardingActions(
-    { python_ok: true, helper_ready: true, gemini_desktop_installed: true, gemini_running: false, accessibility_trusted: true, connected_folders: [] },
+    { helper_ready: true, gemini_desktop_installed: true, gemini_running: false, accessibility_trusted: true, connected_folders: [] },
     { platform: "win32" }
   )
   assert.deepEqual(winNeedsFolder.map((a) => a.id), ["launch_gemini_app", "guide_connect_folder"])
@@ -378,7 +411,9 @@ test("Zero-leak privacy scan across all repository files", () => {
   const leaks = []
   for (const rel of files) {
     if (rel === "test/plugin.test.mjs") continue
-    const content = readFileSync(path.join(ROOT, rel), "utf8")
+    const full = path.join(ROOT, rel)
+    if (!existsSync(full)) continue
+    const content = readFileSync(full, "utf8")
     for (const rx of forbidden) {
       if (rx.test(content)) leaks.push(`${rel} matched ${rx}`)
     }

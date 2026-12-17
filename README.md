@@ -33,8 +33,8 @@ Magpie 插件商店中已有 `gemini-web`、`gemini-mcp-bridge` 与 `gemini-web-
 
 ### 1. 环境要求
 - 已安装并登录官方 Google Gemini 桌面客户端（[官方下载](https://gemini.google.com/app/download)）并开启「任务（Task）」模式；
-- Node.js 18+、Python 3.9+；
-- macOS（首次需 `xcode-select --install` 编译原生 `AXUIElement` 辅助程序）或 Windows 10/11（零依赖调用系统自带 `.NET Framework csc.exe` 1 秒编译，无需 Visual Studio / .NET SDK）。
+- **纯 Node/Bun 零 Python 依赖**（Magpie 自带运行时即可，无需装 Python / pip / conda）；
+- macOS（首次需 `xcode-select --install` 编译原生 `AXUIElement` 辅助程序）或 Windows 10/11（**完全零外部依赖**：直接调用系统自带 `.NET Framework csc.exe` 1 秒编译，无需 Python、无需 Visual Studio、无需 .NET SDK）。
 
 ### 2. 安装到 Magpie
 ```bash
@@ -52,8 +52,8 @@ magpie plugin add ./magpie-gemini-desktop
 npx magpie-gemini-desktop setup            # 缺啥自动拉起对应系统引导（CI/测试环境自动静默跳过）
 npx magpie-gemini-desktop doctor --compile # 零额度体检并编译原生驱动
 ```
-- **全新 macOS（从未配过环境）**：① 若缺 `swiftc`/`python3` 会自动拉起 Apple `xcode-select --install`；② 若未装 `Gemini.app` 会打开官方下载页；③ 若 `Magpie.app` 尚未获辅助功能授权（且未连共享常驻微内核）会自动打开「系统设置 → 辅助功能」并在 Finder 高亮 `Magpie.app` 供勾选一次；④ 在 `Gemini.app → 设置 → 已连接的文件夹` 添加顶层工作目录后，首次派单会自动建槽。
-- **全新 Windows 10/11**：① 若未装 Python 3 会自动打开下载页并提示 `winget install Python.Python.3.12`；② 内置 `.NET Framework csc.exe` 零依赖 1 秒编译 `gemini-uia-helper.exe`；③ 若未装 `Gemini.exe` 自动打开下载页，首次发单点一次蓝色「继续」即可。
+- **全新 macOS（从未配过环境）**：① 若缺 `swiftc` 会自动拉起 Apple `xcode-select --install`；② 若未装 `Gemini.app` 会打开官方下载页；③ 若 `Magpie.app` 尚未获辅助功能授权（且未连共享常驻微内核）会自动打开「系统设置 → 辅助功能」并在 Finder 高亮 `Magpie.app` 供勾选一次；④ 在 `Gemini.app → 设置 → 已连接的文件夹` 添加顶层工作目录后，首次派单会自动建槽。
+- **全新 Windows 10/11（真正零依赖开箱）**：① **无需安装 Python / Visual Studio / .NET SDK**，内置 `.NET Framework csc.exe` 1 秒自动编好 `gemini-uia-helper.exe`；② 若未装 `Gemini.exe` 自动打开下载页，首次发单点一次蓝色「继续」即可。
 
 ### 4. 把 Magpie MCP 网关接入你的 AI 客户端（1 行命令）
 - **Claude Code（已真机实测通过）**：
