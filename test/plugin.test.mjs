@@ -335,13 +335,25 @@ test("Onboarding anti-popup CI/test guard and macOS/Windows action planner", () 
   assert.equal(macViaDaemon.length, 0)
 
   const winMissingApp = planOnboardingActions(
-    { gemini_desktop_installed: false, gemini_running: false, accessibility_trusted: true, connected_folders: [] },
+    { python_ok: true, helper_ready: true, gemini_desktop_installed: false, gemini_running: false, accessibility_trusted: true, connected_folders: [] },
     { platform: "win32" }
   )
   assert.deepEqual(winMissingApp.map((a) => a.id), ["open_gemini_download"])
 
+  const winMissingPy = planOnboardingActions(
+    { python_ok: false, helper_ready: true, gemini_desktop_installed: false, gemini_running: false, accessibility_trusted: true, connected_folders: [] },
+    { platform: "win32" }
+  )
+  assert.deepEqual(winMissingPy.map((a) => a.id), ["install_windows_python", "open_gemini_download"])
+
+  const macMissingClt = planOnboardingActions(
+    { python_ok: true, helper_ready: false, gemini_desktop_installed: true, gemini_running: true, accessibility_trusted: true, connected_folders: ["/work"] },
+    { platform: "darwin" }
+  )
+  assert.deepEqual(macMissingClt.map((a) => a.id), ["install_macos_clt"])
+
   const winNeedsFolder = planOnboardingActions(
-    { gemini_desktop_installed: true, gemini_running: false, accessibility_trusted: true, connected_folders: [] },
+    { python_ok: true, helper_ready: true, gemini_desktop_installed: true, gemini_running: false, accessibility_trusted: true, connected_folders: [] },
     { platform: "win32" }
   )
   assert.deepEqual(winNeedsFolder.map((a) => a.id), ["launch_gemini_app", "guide_connect_folder"])

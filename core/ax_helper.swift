@@ -648,8 +648,8 @@ func findSidebarContainer(_ mw: AXUIElement) -> AXUIElement? {
 }
 
 func findContentContainer(_ mw: AXUIElement) -> AXUIElement? {
-    let ch = findSplitGroupChildren(mw)
-    return ch.count >= 2 ? ch[1] : nil
+    let panes = findSplitGroupChildren(mw).filter { axString($0, kAXRoleAttribute) != "AXSplitter" }
+    return panes.count >= 2 ? panes[1] : panes.last
 }
 
 func listSidebarConversations(_ mw: AXUIElement) -> [SidebarConvItem] {

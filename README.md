@@ -7,7 +7,7 @@
 [![Magpie Plugin: tools + page](https://img.shields.io/badge/Magpie-tools%20%2B%20page-3B82F6)](#安装与上手)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-> **让接入 [Magpie（喜鹊）](https://github.com/yetone/magpie) 的任意 AI Agent（Claude Code、Codex、OpenCode、Antigravity、Cursor 等），通过 Magpie 统一 MCP 工具网关把重体力活和全媒体创作外包给本机官方 Google Gemini 桌面客户端（`Gemini.app` / `Gemini.exe`）的独立额度。**
+> **让接入 [Magpie（喜鹊）](https://github.com/yetone/magpie) 统一 MCP 网关（`http://127.0.0.1:3425/mcp/magpie/tools`）的任意支持 HTTP MCP 的 AI 客户端（已在 macOS 真机实测 Claude Code、Antigravity 与 Magpie 网关；Codex / OpenCode / Cursor 等支持标准 Streamable HTTP MCP 的客户端同理接入），把重体力活和全媒体创作外包给本机官方 Google Gemini 桌面客户端（`Gemini.app` / `Gemini.exe`）的独立额度。**
 >
 > **不是反代**：不抽 Cookie、不碰 OAuth Token、不调 Google 私有接口、不开本地 OpenAI/Anthropic 协议中转、不走 Chrome CDP 网页端、无需任何 Cloudflare 公网隧道。
 
@@ -46,16 +46,30 @@ git clone https://github.com/keepliu28/magpie-gemini-desktop.git
 magpie plugin add ./magpie-gemini-desktop
 ```
 
-### 3. 首次体检与自动编译原生驱动
+### 3. 全新电脑首次自动引导（Mac & Windows）
+装完插件首次加载（或手动执行 `npx magpie-gemini-desktop setup` / 调用 `setup` 工具），会自动检测缺失前置项并拉起对应系统窗口，让你点一次就通：
 ```bash
-npx magpie-gemini-desktop doctor --compile
+npx magpie-gemini-desktop setup            # 缺啥自动拉起对应系统引导（CI/测试环境自动静默跳过）
+npx magpie-gemini-desktop doctor --compile # 零额度体检并编译原生驱动
 ```
-- **macOS**：按体检提示把 **`/Applications/magpie.app`（宿主应用）** 和生成的 **`gemini-ax-helper`** 一起勾选进「系统设置 → 隐私与安全性 → 辅助功能」（改完重启一次 Magpie），并在 `Gemini.app → 设置 → 任务 → 关联的文件夹` 添加你的顶层工作目录；
-- **Windows**：无需辅助功能授权，首次发单时在客户端点击一次「将任务交给 Gemini → 继续」即可永久生效。
+- **全新 macOS（从未配过环境）**：① 若缺 `swiftc`/`python3` 会自动拉起 Apple `xcode-select --install`；② 若未装 `Gemini.app` 会打开官方下载页；③ 若 `Magpie.app` 尚未获辅助功能授权（且未连共享常驻微内核）会自动打开「系统设置 → 辅助功能」并在 Finder 高亮 `Magpie.app` 供勾选一次；④ 在 `Gemini.app → 设置 → 已连接的文件夹` 添加顶层工作目录后，首次派单会自动建槽。
+- **全新 Windows 10/11**：① 若未装 Python 3 会自动打开下载页并提示 `winget install Python.Python.3.12`；② 内置 `.NET Framework csc.exe` 零依赖 1 秒编译 `gemini-uia-helper.exe`；③ 若未装 `Gemini.exe` 自动打开下载页，首次发单点一次蓝色「继续」即可。
+
+### 4. 把 Magpie MCP 网关接入你的 AI 客户端（1 行命令）
+- **Claude Code（已真机实测通过）**：
+  ```bash
+  claude mcp add --transport http magpie http://127.0.0.1:3425/mcp/magpie/tools
+  ```
+- **Codex CLI（`~/.codex/config.toml`）**：
+  ```toml
+  [mcp_servers.magpie]
+  url = "http://127.0.0.1:3425/mcp/magpie/tools"
+  ```
+- **其他支持 Streamable HTTP MCP 的客户端（OpenCode / Cursor 等）**：在 MCP 配置中添加 `http://127.0.0.1:3425/mcp/magpie/tools` 即可直接发现全部 8 个 `magpie-gemini-desktop_*` 工具。
 
 ---
 
-## 向全部 Magpie Agent 暴露的 7 个 MCP 工具
+## 向全部 Magpie Agent 暴露的 8 个 MCP 工具
 
 | 工具名 | 作用 |
 | :--- | :--- |
@@ -64,8 +78,9 @@ npx magpie-gemini-desktop doctor --compile
 | `dispatch` | 同步派单，支持 `.ga-brain` 外脑档案（`profile="image\|media\|ui\|research\|audit\|code"`）与 `[重]` 深度思考档 |
 | `status` | 查看实时 4 槽空闲/占用状态、已挂目录与驱动就绪状态 |
 | `stats` | 查看近 7 天接单成功率、后台算力耗时、估算节省主额度 Token 与 10 万文件水位 |
-| `heal` | 一键自愈：清理死进程槽位锁、自动点掉 10 万文件备份提示「继续」、清除过期熔断并按最久未动清理可再生纯缓存 |
-| `doctor` | 零额度体检环境并自动编译 macOS / Windows 原生驱动 |
+| `heal` | 一键自愈：清理死进程槽位锁与幽灵池 ID、Exit 13 自动补槽、自动点掉 10 万文件备份提示「继续」、按最久未动清理纯缓存 |
+| `doctor` | 零额度体检环境（含共享常驻微内核直连状态）并自动编译 macOS / Windows 原生驱动 |
+| `setup` | 跨平台（macOS + Windows）主动拉起首次引导，缺啥开啥窗口让用户点一次即通（支持 `dry_run=true` 预演） |
 
 ---
 
