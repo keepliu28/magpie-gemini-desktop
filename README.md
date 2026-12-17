@@ -59,13 +59,13 @@ npx magpie-gemini-desktop doctor --compile
 
 | 工具名 | 作用 |
 | :--- | :--- |
-| `gemini_desktop_dispatch_async` | 非阻塞 4 槽异步派单（`<50ms` 返回 `job_id`），不卡住 Claude Code / Codex / Antigravity 主窗口 |
-| `gemini_desktop_collect` | 查看全部异步任务进度，或按 `job_id` 等待并收取 `result.md` 成品 |
-| `gemini_desktop_dispatch` | 同步派单，支持 `.ga-brain` 外脑档案（`profile="image\|media\|ui\|research\|audit\|code"`）与 `[重]` 深度思考档 |
-| `gemini_desktop_status` | 查看实时 4 槽空闲/占用状态、已挂目录与驱动就绪状态 |
-| `gemini_desktop_stats` | 查看近 7 天接单成功率、后台算力耗时、估算节省主额度 Token 与 10 万文件水位 |
-| `gemini_desktop_heal` | 一键自愈：清理死进程槽位锁、自动点掉 10 万文件备份提示「继续」、清除过期熔断并按最久未动清理可再生纯缓存 |
-| `gemini_desktop_doctor` | 零额度体检环境并自动编译 macOS / Windows 原生驱动 |
+| `dispatch_async` | 非阻塞 4 槽异步派单（`<50ms` 返回 `job_id`），不卡住 Claude Code / Codex / Antigravity 主窗口 |
+| `collect` | 查看全部异步任务进度，或按 `job_id` 等待并收取 `result.md` 成品 |
+| `dispatch` | 同步派单，支持 `.ga-brain` 外脑档案（`profile="image\|media\|ui\|research\|audit\|code"`）与 `[重]` 深度思考档 |
+| `status` | 查看实时 4 槽空闲/占用状态、已挂目录与驱动就绪状态 |
+| `stats` | 查看近 7 天接单成功率、后台算力耗时、估算节省主额度 Token 与 10 万文件水位 |
+| `heal` | 一键自愈：清理死进程槽位锁、自动点掉 10 万文件备份提示「继续」、清除过期熔断并按最久未动清理可再生纯缓存 |
+| `doctor` | 零额度体检环境并自动编译 macOS / Windows 原生驱动 |
 
 ---
 

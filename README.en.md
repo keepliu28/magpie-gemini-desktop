@@ -28,13 +28,13 @@ npx magpie-gemini-desktop doctor --compile
 
 ## Exposed MCP Tools
 
-- `gemini_desktop_dispatch_async` — Non-blocking 4-slot async dispatch (`<50ms` return with `job_id`).
-- `gemini_desktop_collect` — Inspect progress or collect completed `result.md` deliverables.
-- `gemini_desktop_dispatch` — Synchronous dispatch with optional `.ga-brain` profiles (`image`, `media`, `ui`, `research`, `audit`, `code`) and `heavy` deep-thinking mode.
-- `gemini_desktop_status` — Live 4-slot pool occupancy & helper status.
-- `gemini_desktop_stats` — 7-day offload telemetry, estimated tokens saved, and 100k file guard status.
-- `gemini_desktop_heal` — Reap dead-PID locks, dismiss 100k backup prompt, unpause stale circuit breakers, and prune oldest inactive caches.
-- `gemini_desktop_doctor` — Zero-quota diagnostics and automatic helper compilation.
+- `dispatch_async` — Non-blocking 4-slot async dispatch (`<50ms` return with `job_id`).
+- `collect` — Inspect progress or collect completed `result.md` deliverables.
+- `dispatch` — Synchronous dispatch with optional `.ga-brain` profiles (`image`, `media`, `ui`, `research`, `audit`, `code`) and `heavy` deep-thinking mode.
+- `status` — Live 4-slot pool occupancy & helper status.
+- `stats` — 7-day offload telemetry, estimated tokens saved, and 100k file guard status.
+- `heal` — Reap dead-PID locks, dismiss 100k backup prompt, unpause stale circuit breakers, and prune oldest inactive caches.
+- `doctor` — Zero-quota diagnostics and automatic helper compilation.
 
 ## License & Attribution
 

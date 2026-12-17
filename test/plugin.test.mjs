@@ -136,7 +136,7 @@ test("CLI --help, stats, and doctor tool execute cleanly without throwing", asyn
 
   const mod = await import(pathToFileURL(path.join(ROOT, "index.mjs")).href)
   const { tool } = await mod.GeminiDesktopTools({ directory: ROOT })
-  const statsJson = JSON.parse(await tool.gemini_desktop_stats.execute({ days: 7 }))
+  const statsJson = JSON.parse(await tool.stats.execute({ days: 7 }))
   assert.equal(typeof statsJson.total_jobs, "number")
 })
 
