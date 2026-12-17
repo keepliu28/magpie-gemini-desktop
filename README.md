@@ -50,7 +50,7 @@ magpie plugin add ./magpie-gemini-desktop
 ```bash
 npx magpie-gemini-desktop doctor --compile
 ```
-- **macOS**：按体检提示把生成的 `gemini-ax-helper` 拖入「系统设置 → 隐私与安全性 → 辅助功能」，并在 `Gemini.app → 设置 → 任务 → 关联的文件夹` 添加你的顶层工作目录；
+- **macOS**：按体检提示把 **`/Applications/magpie.app`（宿主应用）** 和生成的 **`gemini-ax-helper`** 一起勾选进「系统设置 → 隐私与安全性 → 辅助功能」（改完重启一次 Magpie），并在 `Gemini.app → 设置 → 任务 → 关联的文件夹` 添加你的顶层工作目录；
 - **Windows**：无需辅助功能授权，首次发单时在客户端点击一次「将任务交给 Gemini → 继续」即可永久生效。
 
 ---

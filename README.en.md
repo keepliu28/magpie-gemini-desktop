@@ -26,6 +26,8 @@ magpie plugin add magpie-gemini-desktop
 npx magpie-gemini-desktop doctor --compile
 ```
 
+> **macOS Accessibility Note**: Because Magpie's plugin host is spawned by `Magpie.app`, grant Accessibility permission to **both** `/Applications/magpie.app` and `gemini-ax-helper` in **System Settings → Privacy & Security → Accessibility**, then restart Magpie. Windows 10/11 requires no OS accessibility toggle.
+
 ## Exposed MCP Tools
 
 - `dispatch_async` — Non-blocking 4-slot async dispatch (`<50ms` return with `job_id`).
