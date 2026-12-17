@@ -1759,7 +1759,7 @@ namespace AntigravityTurbo
             return Emit(0, true, "Sidebar snapshot ready", new Dictionary<string, object>
             {
                 { "trusted", true },
-                { "gemini_installed", !string.IsNullOrEmpty(FindGeminiExePath()) },
+                { "gemini_installed", !string.IsNullOrEmpty(FindGeminiExe()) },
                 { "gemini_running", IsGeminiRunning() },
                 { "connected_folders", all },
                 { "sidebar_ids", ids },
@@ -1869,7 +1869,7 @@ namespace AntigravityTurbo
                                                 { "code", 0 },
                                                 { "message", "pong" },
                                                 { "trusted", true },
-                                                { "gemini_installed", !string.IsNullOrEmpty(FindGeminiExePath()) },
+                                                { "gemini_installed", !string.IsNullOrEmpty(FindGeminiExe()) },
                                                 { "gemini_running", IsGeminiRunning() },
                                                 { "active_user_alias", ReadActiveAccountAlias() },
                                                 { "daemon_pid", Process.GetCurrentProcess().Id },

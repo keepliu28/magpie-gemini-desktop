@@ -43,6 +43,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from daemon_client import call_daemon, ensure_daemon_running
 from platform_utils import (
     IS_WINDOWS,
+    build_cli_cmd,
     configure_utf8_stdio,
     default_state_dir,
     find_windows_gemini_exe,
@@ -1231,7 +1232,7 @@ def run_helper_json(args: list[str], timeout_sec: float | None = None) -> tuple[
             return d_code, data
     try:
         res = subprocess.run(
-            [str(helper)] + eff_args,
+            build_cli_cmd(helper, eff_args),
             capture_output=True,
             text=True,
             encoding="utf-8",
