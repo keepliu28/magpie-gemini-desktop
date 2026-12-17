@@ -40,9 +40,9 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from daemon_client import call_daemon, ensure_daemon_running
 from platform_utils import (
     IS_WINDOWS,
-    build_cli_cmd,
     configure_utf8_stdio,
     default_state_dir,
     find_windows_gemini_exe,
@@ -51,6 +51,7 @@ from platform_utils import (
     norm_path_key,
     pid_alive,
     safe_relpath,
+    wait_for_path_event,
 )
 from run_status import read_json
 
@@ -341,6 +342,7 @@ def ensure_helper_binary() -> Path:
         eprint(f"正在为 {platform.machine()} 编译 macOS 辅助功能助手 gemini-ax-helper ...")
         tmp_bin = HELPER_BIN.with_name(f".gemini-ax-helper.tmp.{os.getpid()}")
         try:
+            build_env = {k: v for k, v in os.environ.items() if k not in ("SDKROOT", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH")}
             res = subprocess.run(
                 [
                     swiftc,
@@ -355,8 +357,12 @@ def ensure_helper_binary() -> Path:
                 ],
                 capture_output=True,
                 text=True,
+                env=build_env,
             )
             if res.returncode != 0:
+                if HELPER_BIN.exists() and _helper_matches_host_arch(HELPER_BIN):
+                    eprint(f"警告：重编译 gemini-ax-helper 失败，回退复用现有二进制：{(res.stderr or res.stdout).strip()[:200]}")
+                    return HELPER_BIN
                 eprint(f"错误：编译 gemini-ax-helper 失败：\n{res.stderr.strip()}")
                 sys.exit(15)
             os.chmod(tmp_bin, 0o755)
@@ -1189,9 +1195,43 @@ def run_helper_json(args: list[str], timeout_sec: float | None = None) -> tuple[
             eff_args[p_idx] = "--prompt-file"
             eff_args[p_idx + 1] = tmp_prompt_file
     t0 = time.monotonic()
+    # 100x resident micro-kernel fast path (skipped only when GEMINI_DESKTOP_NO_DAEMON=1 or a custom mock helper binary is injected)
+    env_helper = os.environ.get("GEMINI_APP_RUN_HELPER_BIN", "").strip()
+    is_mock_helper = bool(env_helper) and Path(env_helper).name not in ("gemini-ax-helper", "gemini-uia-helper.exe")
+    use_daemon = not is_mock_helper
+    if use_daemon and eff_args:
+        handled, d_code, d_out = call_daemon(eff_args[0], eff_args[1:], timeout_sec=effective_timeout)
+        if handled:
+            if tmp_prompt_file:
+                try:
+                    os.unlink(tmp_prompt_file)
+                except OSError:
+                    pass
+            elapsed = max(0.0, time.monotonic() - t0)
+            data = {}
+            raw = (d_out or "").strip()
+            if raw:
+                for line in reversed(raw.splitlines()):
+                    line = line.strip()
+                    if line.startswith("{") and line.endswith("}"):
+                        try:
+                            data = json.loads(line)
+                            break
+                        except json.JSONDecodeError:
+                            pass
+            if not data:
+                data = {"ok": d_code == 0, "code": d_code, "error": raw or f"daemon 异常退出（退出码 {d_code}）"}
+            record_helper_metric(
+                subcmd=subcmd,
+                duration_sec=elapsed,
+                ok=bool(data.get("ok")) and d_code == 0,
+                timeout=False,
+                code=int(data.get("code", d_code)),
+            )
+            return d_code, data
     try:
         res = subprocess.run(
-            build_cli_cmd(helper, eff_args),
+            [str(helper)] + eff_args,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -1693,19 +1733,23 @@ def _latest_task_unfinished_conv_ids() -> set[str]:
     }
 
 
-def pool_candidates_for_mount(pool: dict, mount_dir: str) -> tuple[list[str], list[str]]:
+def pool_candidates_for_mount(pool: dict, mount_dir: str, active_user_alias: str = "") -> tuple[list[str], list[str]]:
     """返回 (preferred_idle_conv_ids, excluded_conv_ids)。
-    - preferred: 属于 mount_dir、空闲、未在原主人保留期内且上一件已写 DONE 的会话，按历史轮数升序、最近使用时间升序排列。
-    - excluded: 正被活跃进程占用、仍在原主人保留期内(reserved_until > now)、上一件未写 DONE/处于 needs_attention、或登记为其他 mount_dir 的会话。
+    - preferred: 属于 mount_dir、匹配当前账号别名、空闲、未在原主人保留期内且上一件已写 DONE 的会话，按历史轮数升序、最近使用时间升序排列。
+    - excluded: 正被活跃进程占用、仍在原主人保留期内(reserved_until > now)、上一件未写 DONE/处于 needs_attention、或登记为其他 mount_dir/账号的会话。
     """
     mount_canon = norm_path_key(mount_dir) if mount_dir else ""
     unfinished_convs = _latest_task_unfinished_conv_ids()
     now = time.time()
-    preferred = []
+    preferred_unreserved = []
+    preferred_reserved = []
     excluded = []
     convs = pool.get("conversations", {})
     for cid, entry in convs.items():
         if not isinstance(entry, dict):
+            continue
+        entry_alias = str(entry.get("user_alias") or "").strip()
+        if active_user_alias and entry_alias and entry_alias != active_user_alias:
             continue
         emount = norm_path_key(entry.get("mount_dir", "")) if entry.get("mount_dir") else ""
         status = entry.get("status", "idle")
@@ -1717,20 +1761,24 @@ def pool_candidates_for_mount(pool: dict, mount_dir: str) -> tuple[list[str], li
             reserved_until = float(entry.get("reserved_until") or 0.0)
         except (ValueError, TypeError):
             reserved_until = 0.0
-        if reserved_until > now:
-            excluded.append(cid)
-            continue
         last_done = entry.get("last_done")
         last_outcome = str(entry.get("last_outcome") or "")
         if last_done is False or (last_outcome and last_outcome != "done") or (last_done is None and cid in unfinished_convs):
             excluded.append(cid)
             continue
         if mount_canon and emount == mount_canon:
-            preferred.append((int(entry.get("turns") or 0), float(entry.get("last_used_ts") or 0.0), cid))
+            tup = (int(entry.get("turns") or 0), float(entry.get("last_used_ts") or 0.0), cid)
+            if reserved_until > now:
+                # Soft reservation: keep idle slots available as fallback so single-slot pools never self-starve
+                preferred_reserved.append(tup)
+            else:
+                preferred_unreserved.append(tup)
         elif emount and mount_canon and emount != mount_canon:
             excluded.append(cid)
-    preferred.sort(key=lambda x: (x[0], x[1], x[2]))
-    return [x[2] for x in preferred], sorted(set(excluded))
+    preferred_unreserved.sort(key=lambda x: (x[0], x[1], x[2]))
+    preferred_reserved.sort(key=lambda x: (x[0], x[1], x[2]))
+    preferred_ids = [x[2] for x in preferred_unreserved] + [x[2] for x in preferred_reserved]
+    return preferred_ids, sorted(set(excluded))
 
 
 def filter_preferred_convs_live(
@@ -2223,27 +2271,26 @@ def cmd_pool_status(args) -> int:
             save_pool(pool)
     convs = pool.get("conversations", {})
     if getattr(args, "json", False):
-        idle_count = 0
-        busy_count = 0
-        mounts: set[str] = set()
-        for entry in convs.values():
-            if not isinstance(entry, dict):
-                continue
-            mdir = str(entry.get("mount_dir") or "").strip()
-            if mdir and mdir != "*":
-                mounts.add(mdir)
-            if entry.get("status") == "busy" and pid_alive(int(entry.get("busy_pid") or 0)):
-                busy_count += 1
-            else:
-                idle_count += 1
+        idle_count = sum(
+            1
+            for entry in convs.values()
+            if isinstance(entry, dict) and entry.get("status", "idle") == "idle"
+        )
+        mounts = sorted(
+            {
+                str(entry.get("mount_dir") or "").strip()
+                for entry in convs.values()
+                if isinstance(entry, dict) and str(entry.get("mount_dir") or "").strip()
+            }
+        )
         print(
             json.dumps(
                 {
                     "ok": True,
                     "count": len(convs),
                     "idle_count": idle_count,
-                    "busy_count": busy_count,
-                    "mounts": sorted(mounts),
+                    "busy_count": max(0, len(convs) - idle_count),
+                    "mounts": mounts,
                     "conversations": convs,
                 },
                 ensure_ascii=False,
@@ -2255,9 +2302,10 @@ def cmd_pool_status(args) -> int:
         return 0
     print(f"会话复用池（共 {len(convs)} 个槽位）：")
     for cid, entry in sorted(convs.items()):
+        alias_str = f" | 账号={entry.get('user_alias')}" if entry.get("user_alias") else ""
         print(
             f"  - {cid} | 挂载={entry.get('mount_dir')} | 状态={entry.get('status')} "
-            f"| PID={entry.get('busy_pid', 0)} | 轮数={entry.get('turns', 0)}"
+            f"| PID={entry.get('busy_pid', 0)} | 轮数={entry.get('turns', 0)}{alias_str}"
         )
     return 0
 
@@ -2273,6 +2321,7 @@ def cmd_pool_free(args) -> int:
     res_code, res_mount = run_helper_json(["resolve-mount", "--dir", str(target)])
     mount_mode = res_mount.get("folder_mode", "unconnected") if res_code == 0 and res_mount.get("ok") else "unconnected"
     mount_dir = res_mount.get("mount_dir", "") if mount_mode in ("exact", "parent", "bridge") else ""
+    active_user_alias = str(res_mount.get("active_user_alias") or "").strip()
     mount_canon = norm_path_key(mount_dir) if mount_dir else ""
 
     if not mount_canon:
@@ -2293,7 +2342,7 @@ def cmd_pool_free(args) -> int:
         return 1
 
     pool = load_pool()
-    preferred, _ = pool_candidates_for_mount(pool, mount_canon)
+    preferred, _ = pool_candidates_for_mount(pool, mount_canon, active_user_alias=active_user_alias)
     convs = pool.get("conversations", {})
     busy_count = 0
     for entry in convs.values():
@@ -2346,6 +2395,7 @@ def cmd_prepare_pool(args) -> int:
                     reap_dead_pool_leases(pool)
                     pool.setdefault("conversations", {})[cid] = {
                         "mount_dir": os.path.realpath(mount_dir),
+                        "user_alias": str(data.get("active_user_alias") or ""),
                         "status": "idle",
                         "busy_pid": 0,
                         "task_id": "",
@@ -2426,45 +2476,20 @@ def cmd_status(args) -> int:
 
 def cmd_run(args) -> int:
     ensure_state_dirs()
-    emit_json = bool(getattr(args, "json", False))
-
-    def _emit_run_result(ok: bool, exit_code: int, *, task_id: str = "", conv_id: str = "", result_path: str = "", mount_dir: str = "", elapsed_sec: float = 0.0, error: str = "") -> int:
-        if emit_json:
-            print(
-                json.dumps(
-                    {
-                        "ok": ok,
-                        "task_id": task_id,
-                        "conv_id": conv_id,
-                        "result_path": result_path,
-                        "mount_dir": mount_dir,
-                        "elapsed_sec": elapsed_sec,
-                        "exit_code": exit_code,
-                        "error": error,
-                    },
-                    ensure_ascii=False,
-                )
-            )
-        elif ok and result_path:
-            print(result_path)
-        return exit_code
 
     project_dir = Path(args.dir).expanduser().resolve()
     if not project_dir.exists() or not project_dir.is_dir():
-        msg = f"错误：项目文件夹不存在或不是目录：{project_dir}"
-        eprint(msg)
-        return _emit_run_result(False, 2, error=msg)
+        eprint(f"错误：项目文件夹不存在或不是目录：{project_dir}")
+        return 2
 
     brief_src = Path(args.brief).expanduser().resolve()
     if not brief_src.exists() or not brief_src.is_file():
-        msg = f"错误：任务书文件不存在：{brief_src}"
-        eprint(msg)
-        return _emit_run_result(False, 2, error=msg)
+        eprint(f"错误：任务书文件不存在：{brief_src}")
+        return 2
 
     if args.timeout <= 0:
-        msg = "错误：--timeout 必须大于 0（单位：分钟）"
-        eprint(msg)
-        return _emit_run_result(False, 2, error=msg)
+        eprint("错误：--timeout 必须大于 0（单位：分钟）")
+        return 2
 
     allow_open_panel = bool(
         args.allow_open_panel or os.environ.get("GEMINI_APP_RUN_ALLOW_OPEN_PANEL") == "1"
@@ -2483,6 +2508,7 @@ def cmd_run(args) -> int:
     )
     mount_mode = res_mount.get("folder_mode", "unconnected") if res_code == 0 and res_mount.get("ok") else "unconnected"
     mount_dir = res_mount.get("mount_dir", "") if mount_mode in ("exact", "parent", "bridge") else ""
+    active_user_alias = str(res_mount.get("active_user_alias") or "").strip()
 
     try:
         task_id, task_dir = create_task_dir(project_dir)
@@ -2490,9 +2516,8 @@ def cmd_run(args) -> int:
         result_path = task_dir / "result.md"
         shutil.copy2(brief_src, brief_dst)
     except OSError as exc:
-        msg = f"错误：创建任务目录或拷贝任务书失败：{exc}"
-        eprint(msg)
-        return _emit_run_result(False, 2, error=msg)
+        eprint(f"错误：创建任务目录或拷贝任务书失败：{exc}")
+        return 2
 
     target_conv_id = (getattr(args, "conv_id", None) or "").strip()
     if mount_mode == "bridge":
@@ -2564,7 +2589,7 @@ def cmd_run(args) -> int:
         state["elapsed_sec"] = round(time.time() - started_ts, 2)
         save_state(state_file, state)
         eprint(f"派发失败（退出码 13）：{err_msg}")
-        return _emit_run_result(False, 13, task_id=task_id, result_path=str(result_path), mount_dir=mount_dir or str(project_dir), elapsed_sec=state["elapsed_sec"], error=err_msg)
+        return 13
 
     leased_conv_id: str | None = None
     my_pid = os.getpid()
@@ -2750,7 +2775,7 @@ def cmd_run(args) -> int:
                     pool = load_pool()
                     if reap_dead_pool_leases(pool):
                         save_pool(pool)
-                pref_candidates, excl_candidates = pool_candidates_for_mount(pool, mount_dir or str(project_dir))
+                pref_candidates, excl_candidates = pool_candidates_for_mount(pool, mount_dir or str(project_dir), active_user_alias=active_user_alias)
                 if force_new_conv:
                     pref_candidates = []
                     excl_candidates = sorted(set(excl_candidates) | set(pool.get("conversations", {}).keys()) | local_excluded_convs)
@@ -2812,7 +2837,7 @@ def cmd_run(args) -> int:
                     pool = load_pool()
                     if reap_dead_pool_leases(pool):
                         save_pool(pool)
-                preferred_convs, excluded_convs = pool_candidates_for_mount(pool, mount_dir or str(project_dir))
+                preferred_convs, excluded_convs = pool_candidates_for_mount(pool, mount_dir or str(project_dir), active_user_alias=active_user_alias)
                 if force_new_conv:
                     preferred_convs = []
                     excluded_convs = sorted(set(excluded_convs) | set(pool.get("conversations", {}).keys()) | local_excluded_convs)
@@ -2826,7 +2851,7 @@ def cmd_run(args) -> int:
                     code = 13
                     resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
                 else:
-                    helper_args = ["dispatch", "--dir", str(project_dir), "--prompt", prompt, "--skip-post-wait"]
+                    helper_args = ["dispatch", "--dir", str(project_dir), "--prompt", prompt, "--skip-post-wait", "--skip-backup-wait"]
                     if mount_dir:
                         helper_args += ["--mount-dir", mount_dir]
                     for cid in preferred_convs:
@@ -2848,8 +2873,10 @@ def cmd_run(args) -> int:
                         if cid:
                             convs = pool.setdefault("conversations", {})
                             prev_turns = int((convs.get(cid) or {}).get("turns") or 0)
+                            prev_entry_alias = str((convs.get(cid) or {}).get("user_alias") or "")
                             convs[cid] = {
                                 "mount_dir": actual_mount_now,
+                                "user_alias": str(resp.get("active_user_alias") or active_user_alias or prev_entry_alias),
                                 "status": "busy",
                                 "busy_pid": my_pid,
                                 "task_id": task_id,
@@ -2912,7 +2939,7 @@ def cmd_run(args) -> int:
         state["elapsed_sec"] = round(time.time() - started_ts, 2)
         save_state(state_file, state)
         eprint(f"派发失败（退出码 {state['exit_code']}）：{err_msg}")
-        return _emit_run_result(False, state["exit_code"], task_id=task_id, conv_id=str(resp.get("conv_id") or target_conv_id or ""), result_path=str(result_path), mount_dir=mount_dir or str(project_dir), elapsed_sec=state["elapsed_sec"], error=err_msg)
+        return state["exit_code"]
 
     fg_sec = float(resp.get("foreground_sec", 0.0) or 0.0)
     folder_mode = resp.get("folder_mode", "")
@@ -3126,7 +3153,24 @@ def cmd_run(args) -> int:
                     state["quality_followups"] = quality_followup_count
                     save_state(state_file, state)
                     eprint(f"[gemini-app-run] 任务 {task_id} 完成，耗时 {fmt_duration(elapsed)}（排队 {queue_sec_val:.1f}s / 派发 {dispatch_sec_val:.1f}s / 生成 {elapsed:.1f}s）。")
-                    return _emit_run_result(True, 0, task_id=task_id, conv_id=active_conv_id, result_path=str(result_path), mount_dir=actual_mount, elapsed_sec=elapsed)
+                    if getattr(args, "json", False):
+                        print(
+                            json.dumps(
+                                {
+                                    "ok": True,
+                                    "task_id": task_id,
+                                    "conv_id": active_conv_id,
+                                    "result_path": str(result_path),
+                                    "mount_dir": actual_mount,
+                                    "elapsed_sec": elapsed,
+                                    "exit_code": 0,
+                                },
+                                ensure_ascii=False,
+                            )
+                        )
+                    else:
+                        print(str(result_path))
+                    return 0
 
             if steer_file and steer_file.is_file() and active_conv_id:
                 try:
@@ -3201,7 +3245,7 @@ def cmd_run(args) -> int:
                 eprint(f"错误（退出码 124）：{reason}")
                 eprint(f"  任务书副本：{brief_dst}")
                 eprint(f"  期望结果路径：{result_path}")
-                return _emit_run_result(False, 124, task_id=task_id, conv_id=active_conv_id, result_path=str(result_path), mount_dir=actual_mount, elapsed_sec=elapsed, error=reason)
+                return 124
 
             if now - last_backup_check_ts >= backup_check_sec:
                 last_backup_check_ts = now
@@ -3271,7 +3315,7 @@ def cmd_run(args) -> int:
                             f"且任务目录 {task_dir} 无文件变动，已记录 app_state=lost。"
                         )
                         save_state(state_file, state)
-                        return _emit_run_result(False, EXIT_CODE_CONV_LOST, task_id=task_id, conv_id=active_conv_id, result_path=str(result_path), mount_dir=actual_mount, elapsed_sec=state["elapsed_sec"], error=f"会话 {active_conv_id} 未在侧边栏找到且任务目录无变动")
+                        return EXIT_CODE_CONV_LOST
                     save_state(state_file, state)
                 elif chk_ok and chk_data.get("conv_found"):
                     conv_not_found_since = None
@@ -3320,7 +3364,7 @@ def cmd_run(args) -> int:
                             state["elapsed_sec"] = elapsed
                             save_state(state_file, state)
                             eprint(f"错误（退出码 {EXIT_CODE_NEEDS_ATTENTION}）：{reason}")
-                            return _emit_run_result(False, EXIT_CODE_NEEDS_ATTENTION, task_id=task_id, conv_id=active_conv_id, result_path=str(result_path), mount_dir=actual_mount, elapsed_sec=elapsed, error=reason)
+                            return EXIT_CODE_NEEDS_ATTENTION
                         save_state(state_file, state)
                     elif chk_data.get("in_progress"):
                         if needs_attention_since is not None:
@@ -3467,7 +3511,7 @@ def cmd_run(args) -> int:
                                             state["elapsed_sec"] = elapsed
                                             save_state(state_file, state)
                                             eprint(f"错误（退出码 {exit_code}）：{reason}")
-                                            return _emit_run_result(False, exit_code, task_id=task_id, conv_id=active_conv_id, result_path=str(result_path), mount_dir=actual_mount, elapsed_sec=elapsed, error=reason)
+                                            return exit_code
                                     else:
                                         exit_code = c_code if c_code != 0 else EXIT_CODE_CONTINUE_EXHAUSTED
                                         elapsed = round(time.time() - started_ts, 2)
@@ -3487,7 +3531,7 @@ def cmd_run(args) -> int:
                                         state["elapsed_sec"] = elapsed
                                         save_state(state_file, state)
                                         eprint(f"错误（退出码 {exit_code}）：{reason}")
-                                        return _emit_run_result(False, exit_code, task_id=task_id, conv_id=active_conv_id, result_path=str(result_path), mount_dir=actual_mount, elapsed_sec=elapsed, error=reason)
+                                        return exit_code
                         else:
                             final_chk_ok, final_chk_data = try_check_conv_status_nonblocking(active_conv_id, allow_tool=True)
                             if final_chk_ok and final_chk_data.get("conv_found"):
@@ -3531,10 +3575,10 @@ def cmd_run(args) -> int:
                             eprint(f"错误（退出码 {EXIT_CODE_CONTINUE_EXHAUSTED}）：{reason}")
                             eprint(f"  任务书副本：{brief_dst}")
                             eprint(f"  期望结果路径：{result_path}")
-                            return _emit_run_result(False, EXIT_CODE_CONTINUE_EXHAUSTED, task_id=task_id, conv_id=active_conv_id, result_path=str(result_path), mount_dir=actual_mount, elapsed_sec=elapsed, error=reason)
+                            return EXIT_CODE_CONTINUE_EXHAUSTED
 
             sleep_for = min(poll_sec, max(0.2, deadline_ts - now))
-            time.sleep(sleep_for)
+            wait_for_path_event(task_dir, result_path, timeout_sec=sleep_for)
     finally:
         release_pool_lease(leased_conv_id, my_pid, last_done=lease_last_done, last_outcome=lease_last_outcome)
 
@@ -3566,7 +3610,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-folder-menu", action="store_true", help="无空闲已挂载会话时显式允许弹出文件夹菜单新建槽位（默认禁止，保证零浮窗零抢焦点）")
     p.add_argument("--allow-open-panel", action="store_true", help="兼容旧参数：透传给 helper")
     p.add_argument("--all", action="store_true", help="配合 status 使用，显示全部历史任务记录")
-    p.add_argument("--json", action="store_true", help="配合派活或 resolve-mount / pool-status / pool-free / conv-health / rename-conv / read-model 使用，输出原始 JSON")
+    p.add_argument("--json", action="store_true", help="配合 resolve-mount / pool-free / conv-health / rename-conv / read-model 使用，输出原始 JSON")
     return p
 
 

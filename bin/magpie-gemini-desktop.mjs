@@ -9,6 +9,7 @@ import {
   runDoctor,
   runPythonScript,
 } from "../lib/runtime.mjs"
+import { runGuidedOnboarding } from "../lib/onboarding.mjs"
 import path from "node:path"
 
 const [, , cmd = "help", ...rest] = process.argv
@@ -29,6 +30,7 @@ function usage() {
 
 Usage:
   magpie-gemini-desktop doctor [--compile]             Check environment & compile native macOS/Windows helper
+  magpie-gemini-desktop setup [--dry-run] [--force]    Auto-launch macOS/Windows OS onboarding prompts for missing steps
   magpie-gemini-desktop status                         Show 4-slot pool occupancy & helper status
   magpie-gemini-desktop stats [--days 7]               Show 7-day offload telemetry & tokens saved
   magpie-gemini-desktop heal [--force-cache] [--unpause]  Reap dead locks, dismiss 100k popup, prune old caches
@@ -46,6 +48,16 @@ if (cmd === "doctor") {
   const res = await runDoctor({ compile: flag("--compile") })
   console.log(JSON.stringify(res, null, 2))
   process.exit(res.ok ? 0 : 1)
+}
+
+if (cmd === "setup") {
+  const res = await runGuidedOnboarding({
+    dryRun: flag("--dry-run"),
+    force: flag("--force"),
+    triggeredBy: "cli_setup",
+  })
+  console.log(JSON.stringify(res, null, 2))
+  process.exit(res.ready ? 0 : 1)
 }
 
 if (cmd === "status") {

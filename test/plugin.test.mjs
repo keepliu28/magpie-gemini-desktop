@@ -20,6 +20,7 @@ import {
   runDoctor,
   upsertJobRecord,
 } from "../lib/runtime.mjs"
+import { isInteractiveDesktopEnv, planOnboardingActions } from "../lib/onboarding.mjs"
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, "..")
@@ -49,7 +50,7 @@ test("Magpie check.mjs contract: main exports ONLY plugin functions and valid to
     assert.ok(hooks.tool && typeof hooks.tool === "object", "plugin must expose hooks.tool")
 
     const toolEntries = Object.entries(hooks.tool)
-    assert.equal(toolEntries.length, 7, "expected 7 MCP tools")
+    assert.equal(toolEntries.length, 8, "expected 8 MCP tools")
     for (const [name, def] of toolEntries) {
       assert.match(name, /^[A-Za-z0-9_-]{1,48}$/, `invalid tool name: ${name}`)
       assert.equal(typeof def.description, "string", `${name}: missing description`)
@@ -310,6 +311,40 @@ else:
     else process.env.GEMINI_APP_RUN_HELPER_BIN = prevHelperBin
     rmSync(scratch, { recursive: true, force: true })
   }
+})
+
+test("Onboarding anti-popup CI/test guard and macOS/Windows action planner", () => {
+  assert.equal(isInteractiveDesktopEnv({ CI: "true" }, "/tmp", []), false)
+  assert.equal(isInteractiveDesktopEnv({ NODE_ENV: "test" }, "/tmp", []), false)
+  assert.equal(isInteractiveDesktopEnv({ NODE_TEST_CONTEXT: "child-v8" }, "/tmp", []), false)
+  assert.equal(isInteractiveDesktopEnv({}, "/tmp", ["--test"]), false)
+  assert.equal(isInteractiveDesktopEnv({ MAGPIE_CHECK: "1" }, "/tmp", []), false)
+  assert.equal(isInteractiveDesktopEnv({ MAGPIE_GEMINI_NO_AUTO_ONBOARD: "1" }, "/tmp", []), false)
+  assert.equal(isInteractiveDesktopEnv({}, "/tmp/plugins-check-abc123", []), false)
+
+  const macNeedAcc = planOnboardingActions(
+    { gemini_desktop_installed: true, gemini_running: true, accessibility_trusted: false, daemon_mode: false, connected_folders: [] },
+    { platform: "darwin" }
+  )
+  assert.ok(macNeedAcc.some((a) => a.id === "open_macos_accessibility"))
+
+  const macViaDaemon = planOnboardingActions(
+    { gemini_desktop_installed: true, gemini_running: true, accessibility_trusted: true, daemon_mode: true, connected_folders: ["/work"] },
+    { platform: "darwin" }
+  )
+  assert.equal(macViaDaemon.length, 0)
+
+  const winMissingApp = planOnboardingActions(
+    { gemini_desktop_installed: false, gemini_running: false, accessibility_trusted: true, connected_folders: [] },
+    { platform: "win32" }
+  )
+  assert.deepEqual(winMissingApp.map((a) => a.id), ["open_gemini_download"])
+
+  const winNeedsFolder = planOnboardingActions(
+    { gemini_desktop_installed: true, gemini_running: false, accessibility_trusted: true, connected_folders: [] },
+    { platform: "win32" }
+  )
+  assert.deepEqual(winNeedsFolder.map((a) => a.id), ["launch_gemini_app", "guide_connect_folder"])
 })
 
 test("Zero-leak privacy scan across all repository files", () => {

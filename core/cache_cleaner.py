@@ -456,6 +456,32 @@ def _append_cleanup_log(state_dir: Path, record: dict[str, Any]) -> None:
         pass
 
 
+def compute_mount_fingerprint(mount_root: Path) -> str:
+    """O(1)-ish shallow fingerprint (<2ms) of mount_root + 1-level subdirs to avoid redundant 500ms+ os.walk."""
+    parts: list[str] = []
+    try:
+        st_root = mount_root.lstat()
+        parts.append(f"r:{st_root.st_mtime_ns}:{st_root.st_nlink}")
+    except OSError:
+        return ""
+    try:
+        with os.scandir(str(mount_root)) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        parts.append(f"n:{len(entries)}")
+        for entry in entries[:64]:
+            if entry.name in NEVER_PRUNE_INSIDE or _is_link_or_reparse(entry):
+                continue
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    st = entry.stat(follow_symlinks=False)
+                    parts.append(f"{entry.name}:{st.st_mtime_ns}")
+            except OSError:
+                continue
+    except OSError:
+        return ""
+    return "|".join(parts)
+
+
 def ensure_mount_under_limit(
     target_dir: str | Path,
     *,
@@ -496,12 +522,17 @@ def ensure_mount_under_limit(
 
     mount_key = norm_path_key(mount_root)
     count_cache_file = st_dir / "mount_file_counts.json"
+    cur_fp = "" if force_scan else compute_mount_fingerprint(mount_root)
     if not force_scan and not dry_run and ttl > 0:
         cached = _load_count_cache(count_cache_file).get(mount_key)
         if isinstance(cached, dict):
             checked_at = float(cached.get("checked_ts") or 0.0)
             cached_files = int(cached.get("total_files") or 0)
-            if (now - checked_at) < ttl and 0 < cached_files <= hw:
+            cached_fp = str(cached.get("fingerprint") or "")
+            age = now - checked_at
+            ttl_ok = (age < ttl) and (0 < cached_files <= hw)
+            fp_ok = bool(cur_fp and cached_fp and cur_fp == cached_fp and 0 < cached_files <= int(hw * 0.85) and age < max(ttl * 3, 1800))
+            if ttl_ok or fp_ok:
                 return {
                     "ok": True,
                     "action": "cached_healthy",
@@ -529,6 +560,7 @@ def ensure_mount_under_limit(
                     all_counts[mount_key] = {
                         "mount_dir": str(mount_root),
                         "total_files": before_files,
+                        "fingerprint": cur_fp or compute_mount_fingerprint(mount_root),
                         "checked_ts": round(now, 2),
                         "checked_at": datetime.datetime.now().isoformat(timespec="seconds"),
                     }
@@ -618,6 +650,7 @@ def ensure_mount_under_limit(
                 all_counts[mount_key] = {
                     "mount_dir": str(mount_root),
                     "total_files": remaining,
+                    "fingerprint": compute_mount_fingerprint(mount_root),
                     "checked_ts": round(now, 2),
                     "checked_at": record["iso"],
                     "last_action": action,

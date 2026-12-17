@@ -163,8 +163,6 @@ def build_cli_cmd(cli_bin: Path, extra_args: list[str]) -> list[str]:
             return ["cmd", "/c", str(cli_bin), *extra_args]
         # Extensionless python script (gemini-app-run) or .py
         return [sys.executable, str(cli_bin), *extra_args]
-    if not os.access(cli_bin, os.X_OK):
-        return [sys.executable, str(cli_bin), *extra_args]
     return [str(cli_bin), *extra_args]
 
 
@@ -218,3 +216,96 @@ def configure_utf8_stdio() -> None:
                 stream.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
+
+
+def wait_for_path_event(watch_dir: Path, target_file: Path | None = None, *, timeout_sec: float = 2.0) -> bool:
+    """Event-driven OS file watcher (<10ms wakeup) replacing blind sleep polling.
+
+    - macOS/BSD: stdlib select.kqueue() EVFILT_VNODE on watch_dir (and target_file if present)
+    - Windows: ctypes FindFirstChangeNotificationW + WaitForSingleObject
+    - Fallback: short sleep capped at timeout_sec
+    Returns True if a filesystem change event fired before timeout_sec, False on timeout.
+    """
+    import time as _time
+
+    t = max(0.05, float(timeout_sec))
+    if not IS_WINDOWS:
+        import select as _select
+
+        if hasattr(_select, "kqueue"):
+            fds: list[int] = []
+            kq = None
+            try:
+                kq = _select.kqueue()
+                o_evtonly = getattr(os, "O_EVTONLY", os.O_RDONLY)
+                kevents = []
+                fflags = (
+                    _select.KQ_NOTE_WRITE
+                    | _select.KQ_NOTE_EXTEND
+                    | _select.KQ_NOTE_ATTRIB
+                    | _select.KQ_NOTE_RENAME
+                    | _select.KQ_NOTE_LINK
+                )
+                for p in (watch_dir, target_file):
+                    if p is not None and p.exists():
+                        try:
+                            fd = os.open(str(p), o_evtonly)
+                            fds.append(fd)
+                            kevents.append(
+                                _select.kevent(
+                                    fd,
+                                    filter=_select.KQ_FILTER_VNODE,
+                                    flags=_select.KQ_EV_ADD | _select.KQ_EV_CLEAR,
+                                    fflags=fflags,
+                                )
+                            )
+                        except OSError:
+                            continue
+                if kevents:
+                    events = kq.control(kevents, 1, t)
+                    return bool(events)
+            except Exception:
+                pass
+            finally:
+                for fd in fds:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                if kq is not None:
+                    try:
+                        kq.close()
+                    except OSError:
+                        pass
+        _time.sleep(min(t, 0.25))
+        return False
+
+    # Windows event-driven directory watcher (stdlib ctypes, zero deps)
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        FILE_NOTIFY_CHANGE_FILE_NAME = 0x00000001
+        FILE_NOTIFY_CHANGE_SIZE = 0x00000008
+        FILE_NOTIFY_CHANGE_LAST_WRITE = 0x00000010
+        WAIT_OBJECT_0 = 0x00000000
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+        kernel32.FindFirstChangeNotificationW.argtypes = [ctypes.c_wchar_p, ctypes.c_int, ctypes.c_uint32]
+        kernel32.FindFirstChangeNotificationW.restype = ctypes.c_void_p
+        kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+        kernel32.FindCloseChangeNotification.argtypes = [ctypes.c_void_p]
+        kernel32.FindCloseChangeNotification.restype = ctypes.c_int
+        handle = kernel32.FindFirstChangeNotificationW(
+            str(watch_dir),
+            0,
+            FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE,
+        )
+        if handle and handle != INVALID_HANDLE_VALUE:
+            try:
+                res = kernel32.WaitForSingleObject(handle, int(t * 1000))
+                return res == WAIT_OBJECT_0
+            finally:
+                kernel32.FindCloseChangeNotification(handle)
+    except Exception:
+        pass
+    _time.sleep(min(t, 0.25))
+    return False

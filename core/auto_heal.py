@@ -27,6 +27,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from cache_cleaner import ensure_mount_under_limit, read_cleanup_summary
+from daemon_client import call_daemon
 from platform_utils import (
     IS_WINDOWS,
     build_cli_cmd,
@@ -35,6 +36,8 @@ from platform_utils import (
     flock_exclusive,
     flock_unlock,
     is_gemini_app_running,
+    is_subpath,
+    norm_path_key,
     pid_alive,
 )
 
@@ -174,6 +177,153 @@ def try_dismiss_backup_prompt(cli_bin: Path | None = None) -> bool:
         return False
 
 
+def _fetch_live_sidebar_snapshot(cli_bin: Path | None = None) -> dict[str, Any] | None:
+    """Query resident daemon or helper binary for live active_user_alias, connected_folders & sidebar_ids."""
+    if not is_gemini_app_running():
+        return None
+    handled, code, out = call_daemon("list-sidebar", [], timeout_sec=4.0)
+    if handled and code == 0 and out:
+        try:
+            data = json.loads(out.strip().splitlines()[-1])
+            if isinstance(data, dict) and data.get("ok"):
+                return data
+        except Exception:
+            pass
+    cbin = cli_bin or _default_cli_bin()
+    helper = cbin.parent / ("gemini-uia-helper.exe" if IS_WINDOWS else "gemini-ax-helper")
+    if not helper.is_file():
+        return None
+    try:
+        proc = subprocess.run(
+            [str(helper), "list-sidebar"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=4,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            data = json.loads(proc.stdout.strip().splitlines()[-1])
+            if isinstance(data, dict) and data.get("ok"):
+                return data
+    except Exception:
+        pass
+    return None
+
+
+def evict_ghost_pool_slots(
+    live_sidebar_ids: list[str],
+    active_user_alias: str = "",
+    state_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Remove ghost conv_pool.json entries that no longer exist in Gemini.app's live sidebar."""
+    st_dir = state_dir or default_state_dir()
+    pool_file = st_dir / "conv_pool.json"
+    if not pool_file.is_file() or not live_sidebar_ids:
+        return {"evicted": 0, "live_idle_mounts": []}
+    live_set = set(live_sidebar_ids)
+    lock_file = st_dir / "dispatch.lock"
+    evicted = 0
+    live_idle_mounts: set[str] = set()
+    with lock_file.open("a+", encoding="utf-8") as lfh:
+        try:
+            flock_exclusive(lfh, nonblocking=True)
+        except BlockingIOError:
+            return {"evicted": 0, "live_idle_mounts": []}
+        try:
+            try:
+                pool = json.loads(pool_file.read_text(encoding="utf-8"))
+            except Exception:
+                return {"evicted": 0, "live_idle_mounts": []}
+            convs = pool.get("conversations")
+            if not isinstance(convs, dict):
+                return {"evicted": 0, "live_idle_mounts": []}
+            to_delete: list[str] = []
+            for cid, entry in convs.items():
+                if not isinstance(entry, dict):
+                    to_delete.append(cid)
+                    continue
+                if entry.get("status") == "busy" and pid_alive(int(entry.get("busy_pid") or 0)):
+                    continue
+                entry_alias = str(entry.get("user_alias") or "").strip()
+                # Evict entries belonging to the active account (or legacy un-aliased) that vanished from sidebar
+                if (not active_user_alias or not entry_alias or entry_alias == active_user_alias) and cid not in live_set:
+                    to_delete.append(cid)
+                    continue
+                if cid in live_set and entry.get("status", "idle") == "idle":
+                    mdir = str(entry.get("mount_dir") or "").strip()
+                    if mdir:
+                        live_idle_mounts.add(norm_path_key(mdir))
+            for cid in to_delete:
+                convs.pop(cid, None)
+                evicted += 1
+            if evicted > 0:
+                tmp = pool_file.with_name(f"{pool_file.name}.{os.getpid()}.tmp")
+                tmp.write_text(json.dumps(pool, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                tmp.replace(pool_file)
+        finally:
+            flock_unlock(lfh)
+    return {"evicted": evicted, "live_idle_mounts": sorted(live_idle_mounts)}
+
+
+def try_restart_corrupted_gemini_app(state_dir: Path | None = None) -> bool:
+    """Safely restart macOS Gemini.app when its AX window tree self-corrupts (AXWindows[0] == AXApplication) and 0 tasks are busy."""
+    if IS_WINDOWS or not is_gemini_app_running():
+        return False
+    st_dir = state_dir or default_state_dir()
+    pool_file = st_dir / "conv_pool.json"
+    if pool_file.is_file():
+        try:
+            pool = json.loads(pool_file.read_text(encoding="utf-8"))
+            for entry in (pool.get("conversations") or {}).values():
+                if isinstance(entry, dict) and entry.get("status") == "busy" and pid_alive(int(entry.get("busy_pid") or 0)):
+                    return False
+        except Exception:
+            pass
+    try:
+        subprocess.run(["osascript", "-e", 'tell application "Gemini" to quit'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and is_gemini_app_running():
+            time.sleep(0.2)
+        if is_gemini_app_running():
+            subprocess.run(["pkill", "-x", "Gemini"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+            time.sleep(0.6)
+        subprocess.run(["open", "-g", "-a", "/Applications/Gemini.app"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        deadline2 = time.monotonic() + 8.0
+        while time.monotonic() < deadline2:
+            if is_gemini_app_running():
+                time.sleep(1.2)
+                return True
+            time.sleep(0.25)
+    except Exception:
+        return False
+    return False
+
+
+def try_auto_prepare_pool_slot(mount_dir: str, cli_bin: Path | None = None) -> bool:
+    """When mount_dir is already connected but has 0 valid reusable slots, auto-prepare 1 fresh slot."""
+    if not mount_dir or not is_gemini_app_running():
+        return False
+    cbin = cli_bin or _default_cli_bin()
+    if not cbin.is_file():
+        return False
+    try:
+        cmd = build_cli_cmd(cbin, ["prepare-pool", "--dir", str(mount_dir), "--count", "1"])
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=25,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
 def run_auto_heal(
     target_dir: str | Path = "",
     *,
@@ -200,6 +350,34 @@ def run_auto_heal(
     backup_dismissed = try_dismiss_backup_prompt(cli_bin)
     if backup_dismissed:
         actions.append("dismissed_backup_limit_card")
+
+    # Evict ghost conv_pool IDs, recover corrupted Gemini.app AX tree (code 11, NEVER when screen locked!), & auto-rebuild a fresh slot on code-13 retry
+    evicted_ghosts = 0
+    prepared_slot = False
+    sidebar_snap = _fetch_live_sidebar_snapshot(cli_bin)
+    screen_locked = bool(sidebar_snap and sidebar_snap.get("screen_locked"))
+    ax_corrupted = bool(sidebar_snap and sidebar_snap.get("ax_corrupted")) and not screen_locked
+    if not screen_locked and (ax_corrupted or str(reason).startswith("retry_code11")) and try_restart_corrupted_gemini_app(st_dir):
+        actions.append("restarted_corrupted_gemini_app")
+        sidebar_snap = _fetch_live_sidebar_snapshot(cli_bin)
+    if sidebar_snap:
+        live_ids = list(sidebar_snap.get("sidebar_ids") or [])
+        active_alias = str(sidebar_snap.get("active_user_alias") or "")
+        connected_roots = [str(r) for r in (sidebar_snap.get("connected_folders") or []) if r]
+        if live_ids:
+            ev = evict_ghost_pool_slots(live_ids, active_user_alias=active_alias, state_dir=st_dir)
+            evicted_ghosts = int(ev.get("evicted") or 0)
+            if evicted_ghosts > 0:
+                actions.append(f"evicted_ghost_slots:{evicted_ghosts}")
+        if (str(reason).startswith("retry_code13") or "restarted_corrupted_gemini_app" in actions) and target_dir and connected_roots:
+            best_mount = ""
+            for root in sorted(connected_roots, key=len, reverse=True):
+                if is_subpath(target_dir, root):
+                    best_mount = root
+                    break
+            if best_mount and try_auto_prepare_pool_slot(best_mount, cli_bin=cli_bin):
+                prepared_slot = True
+                actions.append(f"prepared_pool_slot:{Path(best_mount).name}")
 
     # Clean oldest regenerable caches on target mount or all registered mounts
     cache_results: list[dict[str, Any]] = []
@@ -244,6 +422,9 @@ def run_auto_heal(
         "app_running": is_gemini_app_running(),
         "actions": actions,
         "reaped_leases": pool_res["reaped_leases"],
+        "evicted_ghosts": evicted_ghosts,
+        "prepared_slot": prepared_slot,
+        "screen_locked": screen_locked,
         "backup_dismissed": backup_dismissed,
         "cache_checks": cache_results,
     }

@@ -18,8 +18,12 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Pipes;
 using System.Linq;
+using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -145,6 +149,10 @@ namespace AntigravityTurbo
                         return CmdRenameConv(args);
                     case "self-test-paths":
                         return CmdSelfTestPaths(args);
+                    case "list-sidebar":
+                        return CmdListSidebar();
+                    case "daemon":
+                        return CmdDaemon(args);
                     default:
                         return Emit(2, false, "Unknown subcommand: " + cmd, null);
                 }
@@ -1351,6 +1359,7 @@ namespace AntigravityTurbo
                 { "folder_mode", folderMode },
                 { "dispatch_mode", "prepare_pool" },
                 { "desktop_restored", true },
+                { "active_user_alias", ReadActiveAccountAlias() },
             });
         }
 
@@ -1469,6 +1478,7 @@ namespace AntigravityTurbo
                 { "prev_response_text", prevResponseText },
                 { "foreground_sec", Math.Round(t0.Elapsed.TotalSeconds, 2) },
                 { "desktop_restored", true },
+                { "active_user_alias", ReadActiveAccountAlias() },
             });
         }
 
@@ -1729,6 +1739,216 @@ namespace AntigravityTurbo
             {
                 { "checks", new[] { ok1, ok2, ok3, ok4 } },
             });
+        }
+
+        private static int CmdListSidebar()
+        {
+            IntPtr hwnd;
+            var root = GetGeminiRootElement(out hwnd, false);
+            var ids = new List<string>();
+            if (root != null)
+            {
+                foreach (var item in ListSidebarConversations(root))
+                {
+                    if (!string.IsNullOrEmpty(item.ConvId)) ids.Add(item.ConvId);
+                }
+            }
+            var official = ReadOfficialConnectedFolders();
+            var bridge = ReadBridgeRoots();
+            var all = official.Count > 0 ? official : bridge;
+            return Emit(0, true, "Sidebar snapshot ready", new Dictionary<string, object>
+            {
+                { "trusted", true },
+                { "gemini_installed", !string.IsNullOrEmpty(FindGeminiExePath()) },
+                { "gemini_running", IsGeminiRunning() },
+                { "connected_folders", all },
+                { "sidebar_ids", ids },
+                { "active_user_alias", ReadActiveAccountAlias() },
+            });
+        }
+
+        private static string QuoteWinArg(string arg)
+        {
+            if (string.IsNullOrEmpty(arg)) return "\"\"";
+            if (arg.IndexOfAny(new[] { ' ', '\t', '\n', '\v', '"' }) < 0) return arg;
+            var sb = new StringBuilder();
+            sb.Append('"');
+            int backslashes = 0;
+            foreach (char c in arg)
+            {
+                if (c == '\\') { backslashes++; }
+                else if (c == '"') { sb.Append('\\', backslashes * 2 + 1); sb.Append('"'); backslashes = 0; }
+                else { if (backslashes > 0) { sb.Append('\\', backslashes); backslashes = 0; } sb.Append(c); }
+            }
+            if (backslashes > 0) sb.Append('\\', backslashes * 2);
+            sb.Append('"');
+            return sb.ToString();
+        }
+
+        private static int CmdDaemon(string[] args)
+        {
+            string rawPipe = GetArg(args, "--pipe", "");
+            if (string.IsNullOrWhiteSpace(rawPipe))
+            {
+                string user = (Environment.UserName ?? "user").Trim();
+                rawPipe = "gemini-desktop-bridge-" + Regex.Replace(user, "[^A-Za-z0-9_-]", "_");
+            }
+            string pipeName = rawPipe.StartsWith(@"\\.\pipe\", StringComparison.OrdinalIgnoreCase)
+                ? rawPipe.Substring(@"\\.\pipe\".Length)
+                : rawPipe;
+
+            var utf8NoBom = new UTF8Encoding(false);
+            var jss = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
+            var selfExe = Assembly.GetExecutingAssembly().Location;
+            var allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "check", "resolve-mount", "dump", "composer-ready", "read-model",
+                "connect-folder", "prepare-pool-slot", "dispatch", "conv-status",
+                "read-response", "continue-conv", "stop-conv", "click-stop",
+                "dismiss-backup-prompt", "rename-conv", "list-sidebar", "self-test-paths"
+            };
+
+            var ps = new PipeSecurity();
+            var curUser = WindowsIdentity.GetCurrent().User;
+            if (curUser != null)
+            {
+                ps.AddAccessRule(new PipeAccessRule(curUser, PipeAccessRights.FullControl, AccessControlType.Allow));
+            }
+
+            bool createdMutex = false;
+            using (var singleInstanceMutex = new Mutex(true, "Local\\" + pipeName + ".lock", out createdMutex))
+            {
+                if (!createdMutex)
+                {
+                    return Emit(0, true, "daemon already running", new Dictionary<string, object> { { "daemon_mode", true } });
+                }
+
+                while (true)
+                {
+                    try
+                    {
+                        using (var server = new NamedPipeServerStream(
+                            pipeName,
+                            PipeDirection.InOut,
+                            4,
+                            PipeTransmissionMode.Byte,
+                            PipeOptions.None,
+                            65536,
+                            65536,
+                            ps))
+                        {
+                            server.WaitForConnection();
+                            using (var reader = new StreamReader(server, utf8NoBom, false, 8192, true))
+                            using (var writer = new StreamWriter(server, utf8NoBom, 8192, true) { AutoFlush = true })
+                            {
+                                string line = reader.ReadLine();
+                                int exitCode = 2;
+                                string stdoutPayload = "{\"ok\":false,\"code\":2,\"error\":\"invalid JSON request\"}";
+                                bool shouldExit = false;
+
+                                if (!string.IsNullOrWhiteSpace(line))
+                                {
+                                    try
+                                    {
+                                        var req = jss.DeserializeObject(line) as Dictionary<string, object>;
+                                        string reqCmd = req != null && req.ContainsKey("cmd") ? Convert.ToString(req["cmd"]) ?? "" : "";
+                                        double reqTimeout = req != null && req.ContainsKey("timeout_sec") ? Convert.ToDouble(req["timeout_sec"]) : 45.0;
+                                        var reqArgs = new List<string>();
+                                        System.Collections.IList arr = (req != null && req.ContainsKey("args")) ? (req["args"] as System.Collections.IList) : null;
+                                        if (arr != null)
+                                        {
+                                            foreach (var o in arr) reqArgs.Add(Convert.ToString(o) ?? "");
+                                        }
+
+                                        if (reqCmd.Equals("ping", StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            exitCode = 0;
+                                            stdoutPayload = jss.Serialize(new Dictionary<string, object>
+                                            {
+                                                { "ok", true },
+                                                { "code", 0 },
+                                                { "message", "pong" },
+                                                { "trusted", true },
+                                                { "gemini_installed", !string.IsNullOrEmpty(FindGeminiExePath()) },
+                                                { "gemini_running", IsGeminiRunning() },
+                                                { "active_user_alias", ReadActiveAccountAlias() },
+                                                { "daemon_pid", Process.GetCurrentProcess().Id },
+                                                { "daemon_mode", true },
+                                            });
+                                        }
+                                        else if (reqCmd.Equals("shutdown", StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            exitCode = 0;
+                                            stdoutPayload = "{\"ok\":true,\"code\":0,\"message\":\"shutting down\"}";
+                                            shouldExit = true;
+                                        }
+                                        else if (allowed.Contains(reqCmd))
+                                        {
+                                            var allArgs = new List<string> { reqCmd };
+                                            allArgs.AddRange(reqArgs);
+                                            var psi = new ProcessStartInfo
+                                            {
+                                                FileName = selfExe,
+                                                Arguments = string.Join(" ", allArgs.Select(QuoteWinArg)),
+                                                UseShellExecute = false,
+                                                RedirectStandardOutput = true,
+                                                RedirectStandardError = true,
+                                                CreateNoWindow = true,
+                                                StandardOutputEncoding = utf8NoBom,
+                                                StandardErrorEncoding = utf8NoBom,
+                                            };
+                                            using (var p = Process.Start(psi))
+                                            {
+                                                var outBuf = new StringBuilder();
+                                                p.OutputDataReceived += (s, ev) => { if (ev.Data != null) outBuf.AppendLine(ev.Data); };
+                                                p.ErrorDataReceived += (s, ev) => { };
+                                                p.BeginOutputReadLine();
+                                                p.BeginErrorReadLine();
+                                                int waitMs = Math.Max(2000, Math.Min((int)(reqTimeout * 1000.0), 120000));
+                                                if (!p.WaitForExit(waitMs))
+                                                {
+                                                    try { p.Kill(); } catch { }
+                                                    exitCode = 14;
+                                                    stdoutPayload = "{\"ok\":false,\"code\":14,\"error\":\"daemon subcommand timed out\"}";
+                                                }
+                                                else
+                                                {
+                                                    p.WaitForExit();
+                                                    exitCode = p.ExitCode;
+                                                    stdoutPayload = outBuf.ToString().Trim();
+                                                }
+                                            }
+                                        }
+                                        else
+                                        {
+                                            exitCode = 2;
+                                            stdoutPayload = "{\"ok\":false,\"code\":2,\"error\":\"daemon unsupported cmd\"}";
+                                        }
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        exitCode = 14;
+                                        stdoutPayload = jss.Serialize(new Dictionary<string, object> { { "ok", false }, { "code", 14 }, { "error", ex.Message } });
+                                    }
+                                }
+
+                                var resp = jss.Serialize(new Dictionary<string, object>
+                                {
+                                    { "exit_code", exitCode },
+                                    { "stdout", stdoutPayload },
+                                });
+                                writer.WriteLine(resp);
+                                try { server.WaitForPipeDrain(); } catch { }
+                                if (shouldExit) return 0;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        Thread.Sleep(50);
+                    }
+                }
+            }
         }
     }
 }

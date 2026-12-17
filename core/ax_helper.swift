@@ -43,7 +43,7 @@ let kBackupPromptPostDispatchWaitSec: Double = 1.5 // 依据: 派发后短窗检
 let kSkipPostWaitSettleUs: UInt32 = 150_000 // 依据: 12-11 并发锁优化，--skip-post-wait 模式下点击发送后仅等待 150ms 让 SwiftUI 接收点击即放锁，其余等生成开始与晚弹备份卡片移到锁外轮询阶段处理
 let kSkipPostWaitQuickVerifySec: Double = 0.3 // 依据: 12-11 并发锁优化，--skip-post-wait 模式下锁内快速确认窗口上限 0.3s，不阻塞后续高优状态查询与停对话
 let kBackupPromptDismissWaitSec: Double = 2.0 // 依据: 后台 AXPress「继续」后等待备份上限卡片消失确认; 实测: AXPress 后 SwiftUI 卡片 0.2-0.5s 移除; 未验证: 高负载极限刷新耗时
-let kMaxReuseScanCandidates = 15 // 依据: 侧边栏复用扫描候选上限,平衡冷启动发现成功率与派发耗时; 实测: 15 条以内扫描 <2s; 未验证: 超长历史列表场景
+let kMaxReuseScanCandidates = 6 // 依据: 仅扫描侧边栏前 6 条近期会话，杜绝空扫长历史耗掉 15-20s
 let kSidebarToggleTimeoutSec: Double = 1.5 // 依据: 侧边栏折叠时后台按 sidebar_toggle 等待会话列表出现; 实测: 0.2-0.4s 展开; 未验证: 高负载极限耗时
 let kConvSwitchTimeoutSec: Double = 1.5 // 依据: 侧边栏 AXPress 切换会话后等待输入区与挂载标签就绪; 实测: 0.25-0.5s 渲染完成; 未验证: 长对话渲染上限
 let kSidebarScrollParentMaxHops = 12 // 依据: 从 sidebar.conversation 按钮沿 AXParent 向上找侧栏 AXScrollArea 的最大层数; 未验证: 大版本嵌套加深时需调大
@@ -103,16 +103,24 @@ struct JSONResult: Codable {
     var model_readable: Bool?
     var composer_ready: Bool?
     var step_timings_ms: [String: Double]?
+    var sidebar_ids: [String]?
+    var daemon_pid: Int32?
+    var daemon_mode: Bool?
+    var ax_corrupted: Bool?
+    var screen_locked: Bool?
 }
 
-func emitAndExit(_ res: JSONResult) -> Never {
+func encodeJSONResult(_ res: JSONResult) -> String {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.withoutEscapingSlashes]
     if let data = try? encoder.encode(res), let s = String(data: data, encoding: .utf8) {
-        print(s)
-    } else {
-        print("{\"ok\":\(res.ok),\"code\":\(res.code)}")
+        return s
     }
+    return "{\"ok\":\(res.ok),\"code\":\(res.code)}"
+}
+
+func emitAndExit(_ res: JSONResult) -> Never {
+    print(encodeJSONResult(res))
     fflush(stdout)
     exit(Int32(res.code))
 }
@@ -443,9 +451,27 @@ func ensureGeminiRunning() -> NSRunningApplication? {
     return getGeminiApp()
 }
 
+func isMacScreenLocked() -> Bool {
+    guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+    if let locked = dict["CGSSessionScreenIsLocked"] as? Bool { return locked }
+    if let lockedNum = dict["CGSSessionScreenIsLocked"] as? NSNumber { return lockedNum.boolValue }
+    return false
+}
+
+func isAXTreeCorrupted(_ axApp: AXUIElement) -> Bool {
+    if isMacScreenLocked() { return false }
+    guard let windows = axAttr(axApp, kAXWindowsAttribute) as? [AXUIElement], !windows.isEmpty else {
+        return false
+    }
+    return windows.allSatisfy { w in
+        CFEqual(w, axApp) || axString(w, kAXRoleAttribute) == "AXApplication"
+    }
+}
+
 func getMainWindow(_ axApp: AXUIElement) -> AXUIElement? {
     let windows = axAttr(axApp, kAXWindowsAttribute) as? [AXUIElement] ?? []
     let candidates = windows.filter { w in
+        if CFEqual(w, axApp) { return false }
         let sub = axString(w, kAXSubroleAttribute)
         let id = axString(w, "AXIdentifier")
         if sub != "AXStandardWindow" || id == "open-panel" { return false }
@@ -464,6 +490,7 @@ func getOpenPanel(_ axApp: AXUIElement) -> AXUIElement? {
 }
 
 func ensureMainWindow(_ axApp: AXUIElement, app: NSRunningApplication) -> AXUIElement? {
+    if isMacScreenLocked() { return nil }
     // 最小化、隐藏(⌘H)、压在别的窗口下、桌面最上但非前台四种状态均可直接拿到主窗口，严禁做任何恢复/抬升动作。
     if let mw = getMainWindow(axApp) { return mw }
 
@@ -478,8 +505,12 @@ func ensureMainWindow(_ axApp: AXUIElement, app: NSRunningApplication) -> AXUIEl
         }
     }
     if !created {
+        _ = runProcess("/usr/bin/open", ["-g", "-a", kGeminiAppPath])
+        created = waitUntil(timeoutSec: 3.0, intervalMs: 100) { getMainWindow(axApp) != nil }
+    }
+    if !created {
         _ = runProcess("/usr/bin/open", ["-g", "googlegemini://newchat"])
-        created = waitUntil(timeoutSec: 8.0, intervalMs: 150) { getMainWindow(axApp) != nil }
+        created = waitUntil(timeoutSec: 4.0, intervalMs: 150) { getMainWindow(axApp) != nil }
     }
     guard let mw = getMainWindow(axApp) else { return nil }
     if wasHidden {
@@ -522,18 +553,22 @@ func dismissStaleDialogs(_ axApp: AXUIElement) {
 }
 
 func findComposerTextArea(_ mw: AXUIElement) -> AXUIElement? {
-    return axFind(mw, maxDepth: 20, pred: { el in
+    let root = findContentContainer(mw) ?? mw
+    let depth = (root === mw) ? 20 : 14
+    return axFind(root, maxDepth: depth, pred: { el in
         guard axString(el, kAXRoleAttribute) == "AXTextArea" else { return false }
         let desc = axString(el, kAXDescriptionAttribute)
         let help = axString(el, kAXHelpAttribute)
         return desc.contains("分配任务") || desc.contains("接下来做什么") || desc.contains("问问") ||
                desc.contains("Assign") || desc.contains("Ask") || desc.lowercased().contains("what's next") ||
                help.contains("Gemini") || !desc.isEmpty
-    }) ?? axFind(mw, maxDepth: 20, pred: { axString($0, kAXRoleAttribute) == "AXTextArea" })
+    }) ?? axFind(root, maxDepth: depth, pred: { axString($0, kAXRoleAttribute) == "AXTextArea" })
 }
 
 func findFolderButton(_ mw: AXUIElement) -> AXUIElement? {
-    return axFind(mw, maxDepth: 15, pred: { el in
+    let root = findContentContainer(mw) ?? mw
+    let depth = (root === mw) ? 15 : 10
+    return axFind(root, maxDepth: depth, pred: { el in
         guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
         let d = axString(el, kAXDescriptionAttribute)
         return d == "文件夹" || d == "Folders" || d == "Folder"
@@ -541,7 +576,9 @@ func findFolderButton(_ mw: AXUIElement) -> AXUIElement? {
 }
 
 func hasRemoveFolderButton(_ mw: AXUIElement) -> Bool {
-    return axFind(mw, maxDepth: 15, pred: { el in
+    let root = findContentContainer(mw) ?? mw
+    let depth = (root === mw) ? 15 : 10
+    return axFind(root, maxDepth: depth, pred: { el in
         guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
         let h = axString(el, kAXHelpAttribute)
         let d = axString(el, kAXDescriptionAttribute)
@@ -551,7 +588,9 @@ func hasRemoveFolderButton(_ mw: AXUIElement) -> Bool {
 
 func hasExactFolderChip(_ mw: AXUIElement, expectedName: String) -> Bool {
     guard hasRemoveFolderButton(mw) else { return false }
-    return axFind(mw, maxDepth: 15, pred: { el in
+    let root = findContentContainer(mw) ?? mw
+    let depth = (root === mw) ? 15 : 10
+    return axFind(root, maxDepth: depth, pred: { el in
         guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
         let d = axString(el, kAXDescriptionAttribute)
         let h = axString(el, kAXHelpAttribute)
@@ -560,7 +599,9 @@ func hasExactFolderChip(_ mw: AXUIElement, expectedName: String) -> Bool {
 }
 
 func hasSelectedFolderChip(_ mw: AXUIElement, expectedName: String) -> Bool {
-    return axFind(mw, maxDepth: 15, pred: { el in
+    let root = findContentContainer(mw) ?? mw
+    let depth = (root === mw) ? 15 : 10
+    return axFind(root, maxDepth: depth, pred: { el in
         guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
         let d = axString(el, kAXDescriptionAttribute)
         let h = axString(el, kAXHelpAttribute)
@@ -1028,10 +1069,25 @@ func selectReusableMountedConversation(
         if extraCount >= kMaxReuseScanCandidates { break }
     }
 
+    // 0. O(1) 当前窗口热槽直达快路径：若当前打开的会话本身就是空闲、未排除且已带精确挂载芯片的候选会话，0 次侧栏点击直接复用
+    if !orderedCandidates.isEmpty && isConversationIdleAndReady(mw) && hasExactFolderChip(mw, expectedName: mountBase) {
+        let curTitle = axString(mw, kAXTitleAttribute)
+        for cand in orderedCandidates {
+            let sel = isElementOrRowSelected(cand.item.element)
+            let descClean = cand.item.desc.trimmingCharacters(in: .whitespacesAndNewlines)
+            let titleMatch = !descClean.isEmpty && (curTitle == "Gemini - \(descClean)" || curTitle.hasSuffix(descClean))
+            if sel.btnSelected || sel.btnValueSelected || sel.parentRowSelected || titleMatch {
+                if cand.registered || conversationMatchesMountDir(mw, mountCanonical: mountCanonical, allConnected: allConnected) {
+                    return ReuseSelectionOutcome(ok: true, convId: cand.item.id, skippedBusyCount: skippedBusy, error: nil)
+                }
+            }
+        }
+    }
+
     for cand in orderedCandidates {
         // 每次点击前重新定位该按钮，防止列表重排导致句柄失效
         guard let wNow = getMainWindow(axApp),
-              let btnNow = axFind(wNow, maxDepth: 16, pred: {
+              let btnNow = axFind(findSidebarContainer(wNow) ?? wNow, maxDepth: 14, pred: {
                   axString($0, kAXRoleAttribute) == "AXButton" &&
                   axString($0, "AXIdentifier") == cand.item.id
               }) else {
@@ -1043,22 +1099,30 @@ func selectReusableMountedConversation(
         }
         let pressErr = axPress(btnNow)
         if pressErr != .success {
-            let alreadySelected = isSidebarConversationAlreadySelected(
-                btnNow,
-                convId: cand.item.id,
-                window: wNow,
-                mountCanonical: mountCanonical,
-                allConnected: allConnected
-            )
-            if !alreadySelected { continue }
+            // SwiftUI AXOutline 按钮在切换成功时也可能返回 -25200 (kAXErrorFailure) 或 -25205
+            usleep(60_000)
+            let wAfterPress = getMainWindow(axApp) ?? wNow
+            let titleAfter = axString(wAfterPress, kAXTitleAttribute)
+            let descClean = cand.item.desc.trimmingCharacters(in: .whitespacesAndNewlines)
+            let switchedByTitle = !descClean.isEmpty && (titleAfter == "Gemini - \(descClean)" || titleAfter.hasSuffix(descClean))
+            if !switchedByTitle {
+                let alreadySelected = isSidebarConversationAlreadySelected(
+                    btnNow,
+                    convId: cand.item.id,
+                    window: wAfterPress,
+                    mountCanonical: mountCanonical,
+                    allConnected: allConnected
+                )
+                if !alreadySelected { continue }
+            }
         }
 
-        let settled = waitUntil(timeoutSec: kConvSwitchTimeoutSec, intervalMs: 60) {
+        let settled = waitUntil(timeoutSec: kConvSwitchTimeoutSec, intervalMs: 35) {
             guard let w2 = getMainWindow(axApp) else { return false }
             return findComposerTextArea(w2) != nil
         }
         if !settled { continue }
-        usleep(120_000) // 依据: 等待右侧正文与目录芯片完成渲染; 实测: 80-120ms 稳定
+        usleep(80_000) // 依据: 等待右侧正文与目录芯片完成渲染; 实测: 60-80ms 稳定
 
         guard let wCheck = getMainWindow(axApp) else { continue }
         if !isConversationIdleAndReady(wCheck) {
@@ -1538,7 +1602,12 @@ func dismissBackupLimitCardIfPresent(_ axApp: AXUIElement, waitTimeoutSec: Doubl
 
 // MARK: - Background Prompt Input & Send
 
-func inputAndSendPromptBackground(_ axApp: AXUIElement, prompt: String, skipPostWait: Bool = false) -> (ok: Bool, backupSkipped: Bool, error: String?) {
+func inputAndSendPromptBackground(
+    _ axApp: AXUIElement,
+    prompt: String,
+    skipPostWait: Bool = false,
+    skipBackupWait: Bool = false
+) -> (ok: Bool, backupSkipped: Bool, error: String?) {
     guard let mw = getMainWindow(axApp), let ta = findComposerTextArea(mw) else {
         return (false, false, "未找到任务输入框(AXTextArea)")
     }
@@ -1546,21 +1615,24 @@ func inputAndSendPromptBackground(_ axApp: AXUIElement, prompt: String, skipPost
     var writeOk = false
     for _ in 0..<2 {
         let err = AXUIElementSetAttributeValue(ta, kAXValueAttribute as CFString, prompt as CFTypeRef)
-        usleep(180_000) // 依据: 等待 SwiftUI 绑定同步到输入框; 实测: 150-200ms 同步完成
-        let readback = axString(ta, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
-        if err == .success && !readback.isEmpty {
+        let synced = waitUntil(timeoutSec: 0.35, intervalMs: 25) {
+            let readback = axString(ta, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+            return !readback.isEmpty
+        }
+        if err == .success && synced {
             writeOk = true
             break
         }
-        usleep(150_000)
+        usleep(80_000)
     }
     if !writeOk {
         return (false, false, "后台通过 AXValue 向 Gemini 任务输入框写入提示词失败")
     }
 
-    let hasSend = waitUntil(timeoutSec: kSendEnableTimeoutSec, intervalMs: 60) {
-        guard let w = getMainWindow(axApp),
-              let sb = axFind(w, maxDepth: 18, pred: { axString($0, "AXIdentifier") == "send_button" }) else {
+    let hasSend = waitUntil(timeoutSec: kSendEnableTimeoutSec, intervalMs: 30) {
+        guard let w = getMainWindow(axApp) else { return false }
+        let root = findContentContainer(w) ?? w
+        guard let sb = axFind(root, maxDepth: 14, pred: { axString($0, "AXIdentifier") == "send_button" }) else {
             return false
         }
         return axBool(sb, kAXEnabledAttribute) ?? false
@@ -1568,14 +1640,15 @@ func inputAndSendPromptBackground(_ axApp: AXUIElement, prompt: String, skipPost
 
     guard hasSend,
           let w = getMainWindow(axApp),
-          let sendBtn = axFind(w, maxDepth: 18, pred: { axString($0, "AXIdentifier") == "send_button" }) else {
+          let sendBtn = axFind(findContentContainer(w) ?? w, maxDepth: 14, pred: { axString($0, "AXIdentifier") == "send_button" }) else {
         return (false, false, "未找到可用的发送按钮(send_button)")
     }
 
     func verifySubmitted(timeout: Double) -> Bool {
-        return waitUntil(timeoutSec: timeout, intervalMs: 100) {
+        return waitUntil(timeoutSec: timeout, intervalMs: 40) {
             guard let w2 = getMainWindow(axApp) else { return false }
-            if axFind(w2, maxDepth: 18, pred: { axString($0, "AXIdentifier") == "stop_button" }) != nil {
+            let root2 = findContentContainer(w2) ?? w2
+            if axFind(root2, maxDepth: 14, pred: { axString($0, "AXIdentifier") == "stop_button" }) != nil {
                 return true
             }
             if let ta2 = findComposerTextArea(w2) {
@@ -1592,7 +1665,7 @@ func inputAndSendPromptBackground(_ axApp: AXUIElement, prompt: String, skipPost
 
     var backupSkipped = false
     if skipPostWait {
-        usleep(kSkipPostWaitSettleUs)
+        usleep(60_000)
         if dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: 0.0) {
             backupSkipped = true
         }
@@ -1600,24 +1673,26 @@ func inputAndSendPromptBackground(_ axApp: AXUIElement, prompt: String, skipPost
         return (true, backupSkipped, nil)
     }
 
-    usleep(400_000) // 依据: 等待可能出现的备份提示卡片或一次性引导页渲染; 实测: 无弹窗时直接跳过
+    if !skipBackupWait {
+        usleep(200_000)
+    }
     if dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: 0.0) {
         backupSkipped = true
     } else if let wOnb = getMainWindow(axApp),
-              let contBtn = axFind(wOnb, maxDepth: 15, pred: { el in
+              let contBtn = axFind(findContentContainer(wOnb) ?? wOnb, maxDepth: 12, pred: { el in
                   guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
                   let id = axString(el, "AXIdentifier")
                   let d = axString(el, kAXDescriptionAttribute)
                   return id == "tab_stop_继续" || id == "tab_stop_Continue" || d == "继续" || d == "Continue"
               }) {
         axPress(contBtn)
-        usleep(450_000)
+        usleep(250_000)
     }
 
     var submitted = verifySubmitted(timeout: kSubmitVerifyHalfTimeoutSec)
     if !submitted {
         if let wRetry = getMainWindow(axApp),
-           let sbRetry = axFind(wRetry, maxDepth: 18, pred: { axString($0, "AXIdentifier") == "send_button" }),
+           let sbRetry = axFind(findContentContainer(wRetry) ?? wRetry, maxDepth: 14, pred: { axString($0, "AXIdentifier") == "send_button" }),
            (axBool(sbRetry, kAXEnabledAttribute) ?? false) {
             axPress(sbRetry)
         }
@@ -1628,7 +1703,7 @@ func inputAndSendPromptBackground(_ axApp: AXUIElement, prompt: String, skipPost
         return (false, backupSkipped, "后台点击发送按钮后输入框未清空，任务可能未成功发出")
     }
 
-    if !backupSkipped && dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: kBackupPromptPostDispatchWaitSec) {
+    if !skipBackupWait && !backupSkipped && dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: kBackupPromptPostDispatchWaitSec) {
         backupSkipped = true
     }
     return (true, backupSkipped, nil)
@@ -2047,6 +2122,9 @@ if cmd == "prepare-pool-slot" {
     }
     let axApp = AXUIElementCreateApplication(app.processIdentifier)
     guard let mw = ensureMainWindow(axApp, app: app) else {
+        if isMacScreenLocked() {
+            emitAndExit(JSONResult(ok: false, code: 11, error: "macOS 屏幕处于锁定状态（系统安全策略屏蔽辅助功能窗口树），请解锁屏幕后重试", screen_locked: true))
+        }
         emitAndExit(JSONResult(ok: false, code: 11, error: "Gemini.app 已运行但未能获取主窗口"))
     }
     dismissStaleDialogs(axApp)
@@ -2093,6 +2171,7 @@ if cmd == "prepare-pool-slot" {
         target_dir: absDir,
         foreground_sec: 0.0,
         prev_app: snapshot.prevAppName,
+        active_user_alias: resolveActiveUserAlias(),
         conv_id: newConvId,
         dispatch_mode: "prepare_pool",
         desktop_restored: r.restored,
@@ -2138,6 +2217,7 @@ if cmd == "dispatch" {
     var prompt = ""
     var allowFolderMenu = false
     var skipPostWait = false
+    var skipBackupWait = false
     var preferredConvIds: [String] = []
     var excludedConvIds: Set<String> = []
     var i = 1
@@ -2162,6 +2242,9 @@ if cmd == "dispatch" {
             i += 1
         } else if args[i] == "--skip-post-wait" {
             skipPostWait = true
+            i += 1
+        } else if args[i] == "--skip-backup-wait" {
+            skipBackupWait = true
             i += 1
         } else if args[i] == "--allow-open-panel" {
             // 兼容旧 CLI 参数：不再走前台 open-panel
@@ -2202,6 +2285,9 @@ if cmd == "dispatch" {
     }
     let axApp = AXUIElementCreateApplication(app.processIdentifier)
     guard let mw = ensureMainWindow(axApp, app: app) else {
+        if isMacScreenLocked() {
+            emitAndExit(JSONResult(ok: false, code: 11, error: "macOS 屏幕处于锁定状态（系统安全策略屏蔽辅助功能窗口树），请解锁屏幕后重试", screen_locked: true))
+        }
         emitAndExit(JSONResult(ok: false, code: 11, error: "Gemini.app 已运行但未能获取主窗口"))
     }
 
@@ -2266,7 +2352,7 @@ if cmd == "dispatch" {
         }
         folderMode = conn.mode
         dispatchMode = "new_menu"
-        let sent = inputAndSendPromptBackground(axApp, prompt: prompt, skipPostWait: skipPostWait)
+        let sent = inputAndSendPromptBackground(axApp, prompt: prompt, skipPostWait: skipPostWait, skipBackupWait: skipBackupWait)
         if !sent.ok {
             emitAndExit(JSONResult(
                 ok: false,
@@ -2305,6 +2391,7 @@ if cmd == "dispatch" {
             foreground_sec: 0.0,
             prev_app: snapshot.prevAppName,
             window_title: title,
+            active_user_alias: resolveActiveUserAlias(),
             backup_skipped: sent.backupSkipped,
             conv_id: newCid.isEmpty ? nil : newCid,
             dispatch_mode: dispatchMode,
@@ -2329,7 +2416,7 @@ if cmd == "dispatch" {
         ))
     }
 
-    let sent = inputAndSendPromptBackground(axApp, prompt: prompt)
+    let sent = inputAndSendPromptBackground(axApp, prompt: prompt, skipPostWait: skipPostWait, skipBackupWait: skipBackupWait)
     if !sent.ok {
         emitAndExit(JSONResult(
             ok: false,
@@ -2357,6 +2444,7 @@ if cmd == "dispatch" {
         foreground_sec: 0.0,
         prev_app: prevName,
         window_title: title,
+        active_user_alias: resolveActiveUserAlias(),
         backup_skipped: sent.backupSkipped,
         conv_id: selectedConvId,
         dispatch_mode: dispatchMode
@@ -3298,6 +3386,316 @@ if cmd == "read-model" {
         emitAndExit(JSONResult(ok: true, code: 0, message: "读取到模型档位控件", model_tier: label, model_readable: true))
     }
     emitAndExit(JSONResult(ok: true, code: 0, message: "AX 树未暴露模型/思考档位控件，读不到", model_readable: false))
+}
+
+// MARK: - Fast Sidebar Snapshot & Resident Micro-Kernel Daemon (Unix Socket 0600)
+
+func buildCheckSnapshot() -> JSONResult {
+    let trusted = AXIsProcessTrusted()
+    let installed = FileManager.default.fileExists(atPath: kGeminiAppPath)
+    let running = (getGeminiApp() != nil)
+    let activeUserAlias = resolveActiveUserAlias()
+    let connected = readAuthorizedConnectedFolders(activeUserAlias: activeUserAlias)
+    let rec = recommendedRootsStatus(connected: connected)
+    if !trusted {
+        return JSONResult(
+            ok: false, code: 10,
+            error: "缺少 macOS 辅助功能权限：请打开「系统设置 -> 隐私与安全性 -> 辅助功能」，允许当前终端或调用程序控制电脑后重试。",
+            trusted: false, gemini_running: running, gemini_installed: installed,
+            connected_folders: connected, active_user_alias: activeUserAlias, recommended_roots: rec
+        )
+    }
+    if !installed {
+        return JSONResult(
+            ok: false, code: 11,
+            error: "未检测到 /Applications/Gemini.app，请先安装 Google Gemini 桌面端。",
+            trusted: true, gemini_running: false, gemini_installed: false,
+            connected_folders: connected, active_user_alias: activeUserAlias, recommended_roots: rec
+        )
+    }
+    return JSONResult(
+        ok: true, code: 0,
+        message: "辅助功能权限与 Gemini.app 状态正常（纯后台零弹窗复用派发就绪）",
+        trusted: true, gemini_running: running, gemini_installed: true,
+        connected_folders: connected, active_user_alias: activeUserAlias, recommended_roots: rec
+    )
+}
+
+func buildSidebarSnapshot() -> JSONResult {
+    var base = buildCheckSnapshot()
+    if !base.ok { return base }
+    if isMacScreenLocked() {
+        base.sidebar_ids = []
+        base.screen_locked = true
+        base.ax_corrupted = false
+        return base
+    }
+    guard let app = getGeminiApp() else {
+        base.sidebar_ids = []
+        return base
+    }
+    let axApp = AXUIElementCreateApplication(app.processIdentifier)
+    if isAXTreeCorrupted(axApp) {
+        base.sidebar_ids = []
+        base.ax_corrupted = true
+        return base
+    }
+    guard let mw = getMainWindow(axApp) else {
+        base.sidebar_ids = []
+        return base
+    }
+    let items = listSidebarConversations(mw)
+    base.sidebar_ids = items.map { $0.id }
+    base.ax_corrupted = false
+    base.screen_locked = false
+    return base
+}
+
+if cmd == "list-sidebar" {
+    emitAndExit(buildSidebarSnapshot())
+}
+
+if cmd == "daemon" {
+    var socketPath = NSHomeDirectory() + "/.local/state/gemini-desktop/bridge.sock"
+    var i = 1
+    while i < args.count {
+        if args[i] == "--socket", i + 1 < args.count {
+            socketPath = args[i + 1]
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    let sockURL = URL(fileURLWithPath: socketPath)
+    try? FileManager.default.createDirectory(at: sockURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+    // Single-instance exclusive lock prevents concurrent spawns from unlinking a live daemon's socket
+    let lockPath = socketPath + ".lock"
+    let lockFd = Darwin.open(lockPath, O_CREAT | O_RDWR, 0o600)
+    if lockFd < 0 {
+        emitAndExit(JSONResult(ok: false, code: 1, error: "daemon lock open() failed: \(errno)"))
+    }
+    var fl = Darwin.flock(l_start: 0, l_len: 0, l_pid: 0, l_type: Int16(F_WRLCK), l_whence: Int16(SEEK_SET))
+    if Darwin.fcntl(lockFd, F_SETLK, &fl) != 0 {
+        close(lockFd)
+        emitAndExit(JSONResult(ok: true, code: 0, message: "daemon already running", daemon_mode: true))
+    }
+    unlink(socketPath)
+
+    let serverFd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+    if serverFd < 0 {
+        close(lockFd)
+        emitAndExit(JSONResult(ok: false, code: 1, error: "daemon socket() failed: \(errno)"))
+    }
+
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let pathBytes = Array(socketPath.utf8)
+    let maxSunPath = MemoryLayout.size(ofValue: addr.sun_path) - 1
+    if pathBytes.count > maxSunPath {
+        close(serverFd)
+        close(lockFd)
+        emitAndExit(JSONResult(ok: false, code: 2, error: "socket path too long (\(pathBytes.count) > \(maxSunPath))"))
+    }
+    withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+        ptr.withMemoryRebound(to: UInt8.self, capacity: maxSunPath + 1) { buf in
+            for idx in 0..<pathBytes.count { buf[idx] = pathBytes[idx] }
+            buf[pathBytes.count] = 0
+        }
+    }
+
+    let oldUmask = umask(0o177)
+    let bindRes = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+            Darwin.bind(serverFd, saPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+    }
+    umask(oldUmask)
+    if bindRes != 0 {
+        let e = errno
+        close(serverFd)
+        close(lockFd)
+        emitAndExit(JSONResult(ok: false, code: 1, error: "daemon bind() failed: \(e)"))
+    }
+    chmod(socketPath, 0o600)
+    if Darwin.listen(serverFd, 32) != 0 {
+        let e = errno
+        close(serverFd)
+        unlink(socketPath)
+        close(lockFd)
+        emitAndExit(JSONResult(ok: false, code: 1, error: "daemon listen() failed: \(e)"))
+    }
+
+    // Write PID & metadata next to socket
+    let pidFile = socketPath + ".pid"
+    try? "\(getpid())\n".write(toFile: pidFile, atomically: true, encoding: .utf8)
+    signal(SIGPIPE, SIG_IGN)
+    let cleanupQueue = DispatchQueue(label: "gemini.desktop.daemon.signal")
+    let sigTermSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: cleanupQueue)
+    let sigIntSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: cleanupQueue)
+    signal(SIGTERM, SIG_IGN)
+    signal(SIGINT, SIG_IGN)
+    let shutdown: () -> Void = {
+        close(serverFd)
+        unlink(socketPath)
+        unlink(pidFile)
+        close(lockFd)
+        exit(0)
+    }
+    sigTermSrc.setEventHandler(handler: shutdown)
+    sigIntSrc.setEventHandler(handler: shutdown)
+    sigTermSrc.resume()
+    sigIntSrc.resume()
+
+    let selfBin = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
+    let myUid = geteuid()
+    let allowedForward = Set([
+        "resolve-mount", "plan-desktop-restore", "connect-folder", "prepare-pool-slot",
+        "dispatch", "dismiss-backup-prompt", "conv-status", "continue-conv",
+        "stop-conv", "rename-conv", "read-model", "dump"
+    ])
+
+    func sendAll(_ fd: Int32, _ data: Data) {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var sent = 0
+            while sent < data.count {
+                let n = Darwin.write(fd, base.advanced(by: sent), data.count - sent)
+                if n <= 0 { break }
+                sent += n
+            }
+        }
+    }
+
+    func runSelfSubcommand(_ subArgs: [String], timeoutSec: Double) -> (Int32, String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: selfBin)
+        proc.arguments = subArgs
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+        } catch {
+            try? outPipe.fileHandleForReading.close()
+            try? outPipe.fileHandleForWriting.close()
+            return (1, encodeJSONResult(JSONResult(ok: false, code: 1, error: "daemon exec error: \(error.localizedDescription)")))
+        }
+        // Close parent's write-end so EOF arrives cleanly when child exits; drain stdout asynchronously to prevent 64KB pipe deadlock
+        try? outPipe.fileHandleForWriting.close()
+        var outData = Data()
+        let readDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            try? outPipe.fileHandleForReading.close()
+            readDone.signal()
+        }
+        let deadline = Date().addingTimeInterval(max(2.0, min(timeoutSec, 120.0)))
+        while proc.isRunning && Date() < deadline {
+            usleep(15_000)
+        }
+        if proc.isRunning {
+            proc.terminate()
+            usleep(150_000)
+            if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
+            proc.waitUntilExit()
+            _ = readDone.wait(timeout: .now() + 0.5)
+            return (14, encodeJSONResult(JSONResult(ok: false, code: 14, error: "daemon subcommand timed out")))
+        }
+        proc.waitUntilExit()
+        _ = readDone.wait(timeout: .now() + 2.0)
+        let outStr = String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return (proc.terminationStatus, outStr)
+    }
+
+    while true {
+        let clientFd = Darwin.accept(serverFd, nil, nil)
+        if clientFd < 0 {
+            if errno == EINTR { continue }
+            usleep(20_000)
+            continue
+        }
+        defer { close(clientFd) }
+
+        var peerUid: uid_t = 0
+        var peerGid: gid_t = 0
+        if getpeereid(clientFd, &peerUid, &peerGid) != 0 || peerUid != myUid {
+            let errResp = "{\"exit_code\":10,\"stdout\":\"{\\\"ok\\\":false,\\\"code\\\":10,\\\"error\\\":\\\"UID mismatch\\\"}\"}\n"
+            sendAll(clientFd, Data(errResp.utf8))
+            continue
+        }
+
+        // Read newline-delimited JSON request (up to 4MB)
+        var tv = timeval(tv_sec: 5, tv_usec: 0)
+        setsockopt(clientFd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        var reqData = Data()
+        var buf = [UInt8](repeating: 0, count: 8192)
+        while reqData.count < 4 * 1024 * 1024 {
+            let n = Darwin.read(clientFd, &buf, buf.count)
+            if n <= 0 { break }
+            reqData.append(contentsOf: buf[0..<n])
+            if buf[0..<n].contains(UInt8(ascii: "\n")) { break }
+        }
+
+        var exitCode: Int32 = 2
+        var stdoutPayload = ""
+        if let obj = try? JSONSerialization.jsonObject(with: reqData) as? [String: Any],
+           let reqCmd = obj["cmd"] as? String {
+            let reqArgs = (obj["args"] as? [String]) ?? []
+            let reqTimeout = (obj["timeout_sec"] as? Double) ?? 45.0
+            if reqCmd == "ping" {
+                let trusted = AXIsProcessTrusted()
+                let res = JSONResult(
+                    ok: true, code: 0,
+                    message: "pong",
+                    trusted: trusted,
+                    gemini_running: getGeminiApp() != nil,
+                    gemini_installed: FileManager.default.fileExists(atPath: kGeminiAppPath),
+                    active_user_alias: resolveActiveUserAlias(),
+                    daemon_pid: getpid(),
+                    daemon_mode: true
+                )
+                exitCode = 0
+                stdoutPayload = encodeJSONResult(res)
+            } else if reqCmd == "check" {
+                var snap = buildCheckSnapshot()
+                snap.daemon_pid = getpid()
+                snap.daemon_mode = true
+                exitCode = Int32(snap.code)
+                stdoutPayload = encodeJSONResult(snap)
+            } else if reqCmd == "list-sidebar" {
+                var snap = buildSidebarSnapshot()
+                snap.daemon_pid = getpid()
+                snap.daemon_mode = true
+                exitCode = Int32(snap.code)
+                stdoutPayload = encodeJSONResult(snap)
+            } else if reqCmd == "shutdown" {
+                let respObj: [String: Any] = ["exit_code": 0, "stdout": "{\"ok\":true,\"code\":0,\"message\":\"shutting down\"}"]
+                if let rData = try? JSONSerialization.data(withJSONObject: respObj) {
+                    var out = rData
+                    out.append(UInt8(ascii: "\n"))
+                    sendAll(clientFd, out)
+                }
+                close(clientFd)
+                shutdown()
+            } else if allowedForward.contains(reqCmd) {
+                (exitCode, stdoutPayload) = runSelfSubcommand([reqCmd] + reqArgs, timeoutSec: reqTimeout)
+            } else {
+                exitCode = 2
+                stdoutPayload = encodeJSONResult(JSONResult(ok: false, code: 2, error: "daemon unsupported cmd: \(reqCmd)"))
+            }
+        } else {
+            exitCode = 2
+            stdoutPayload = encodeJSONResult(JSONResult(ok: false, code: 2, error: "invalid JSON request"))
+        }
+
+        let respObj: [String: Any] = ["exit_code": Int(exitCode), "stdout": stdoutPayload]
+        if let rData = try? JSONSerialization.data(withJSONObject: respObj) {
+            var out = rData
+            out.append(UInt8(ascii: "\n"))
+            sendAll(clientFd, out)
+        }
+    }
 }
 
 emitAndExit(JSONResult(ok: false, code: 2, error: "未知子命令：\(cmd)"))
