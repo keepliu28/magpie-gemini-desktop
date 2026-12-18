@@ -1,48 +1,90 @@
+<div align="center">
+
+<img src="docs/assets/icon.png" alt="magpie-gemini-desktop icon" width="110" />
+
+# ⚡ magpie-gemini-desktop — Gemini Desktop Tools
+
 [简体中文](README.md) | **English**
 
-# ⚡ magpie-gemini-desktop — Gemini Desktop Tools for Magpie
+[![Platform: macOS & Windows 10/11](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%2010%2F11-000000)](#install--quick-start)
+[![Zero Proxy](https://img.shields.io/badge/Architecture-Zero%20Proxy%20%7C%20Zero%20Cookies%20%7C%20Zero%20CDP-10B981)](#how-this-differs-from-existing-gemini-plugins)
+[![Zero Python](https://img.shields.io/badge/Runtime-Pure%20Node%2FBun%20·%20Zero%20Python-3B82F6)](#how-this-differs-from-existing-gemini-plugins)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-> **Let any HTTP-MCP-capable AI agent connected to [Magpie](https://github.com/yetone/magpie)'s unified MCP gateway (`http://127.0.0.1:3425/mcp/magpie/tools` — live-tested on macOS with Claude Code, Antigravity & Magpie; standard Streamable HTTP MCP compatible with Codex, OpenCode, Cursor, etc.) offload heavy coding audits, research, Nano Banana 2K image generation, Lyria 3.5 music, native TTS, and multimodal PDF review to your local official Google Gemini Desktop App (`Gemini.app` / `Gemini.exe`).**
+![magpie-gemini-desktop architecture](docs/assets/hero.png)
+
+> **Let Claude Code, Claude Desktop (incl. 3p/Cowork), DeepSeek Harness (DSH), Codex CLI, Cursor, OpenCode, Antigravity, and any MCP client offload Nano Banana 2K images, Lyria 3.5 music & TTS, 16:9 & 9:16 motion MP4 / animated GIF, Google live search, YouTube search/summary, and 4-slot async repo work to your local official Google Gemini Desktop App (`Gemini.app` / `Gemini.exe`).**
 >
-> **NOT a reverse proxy**: zero cookie extraction, zero OAuth token capture, zero private API replay, zero Chrome CDP, zero Cloudflare tunnels, and zero local OpenAI/Anthropic model proxy endpoints.
+> **NOT a reverse proxy**: zero cookie extraction, zero OAuth token capture, zero private API replay, zero Chrome CDP, and zero Cloudflare tunnels. Works **both as a Magpie plugin** and **standalone directly from GitHub via zero-port `stdio` MCP (no Magpie app required)**.
+
+</div>
+
+---
+
+## 5-Second Quick Start: 5 Everyday Copy-Paste Examples
+
+Once installed, restart your client and speak naturally **or** type `/ga <anything>` (`/magpie-gemini-desktop <anything>`):
+
+1. 🎨 **Nano Banana 2K Image / Cover / Architecture Card**
+   - Natural speech: `Draw a 2K warm paper-sticker cover image and save it to ./cover.png`
+   - Slash: `/ga 画一张 2K 暖纸贴纸风封面图保存到 ./cover.png`
+2. 🎬 **16:9 / 9:16 Animated GIF, Audio MP4 & Lyria 3.5 BGM**
+   - Natural speech: `Create a 16:9 animated GIF showcase with a custom indie-rock BGM under ./demo/`
+   - *(Honest desktop boundary: official desktop Task Mode does not expose native Veo yet; the plugin composes 1080p audio MP4s and two-pass palette-optimized GIFs via `image_gen` + `music_gen` + `ffmpeg`.)*
+3. 🔍 **Google Live Search & Opt-in YouTube Search/Summary**
+   - Live Search: `Search Google for Node.js 24 release highlights with official source citations`
+   - YouTube (OFF by default for prompt-injection safety): `/ga enable youtube` → `Summarize this YouTube video https://youtu.be/...`
+4. ⚡ **4-Slot Background Async Offload (Audits, Coding, Unit Tests, Long PDFs)**
+   - Natural speech: `Run a full codebase security audit and add unit tests in background async mode while we keep coding here`
+   - Collect later: `/ga collect`
+5. 🛠️ **Self-Heal · Auto-Wire · 5 Switches · Smoke Test · GitHub Self-Upgrade**
+   - `/ga how to use` (or `npx magpie-gemini-desktop guide --popup`) · `/ga smoke` · `/ga check update` · `/ga upgrade`
+
+---
+
+## Install & Quick Start
+
+### Option A — Install inside Magpie
+```bash
+magpie plugin add magpie-gemini-desktop
+```
+First load builds the native helper (`AXUIElement` on macOS / built-in `.NET csc.exe` `UIAutomation` on Windows), starts the resident micro-kernel daemon, offers a one-click dialog to wire Claude Code / Claude Desktop / DeepSeek Harness (DSH) / Codex / Cursor / OpenCode (skipping native Antigravity automatically), runs the smoke test, and shows the 5 quickstart examples (dismissible once, and re-openable anytime from the Magpie plugin page or `/ga how to use`).
+
+### Option B — Install Directly from GitHub (No Magpie App Needed!)
+Don't use Magpie? The standalone installer automatically wires **zero-port `stdio` MCP** (`magpie-gemini-desktop mcp`) + auto-routing rules + `/ga` slash commands directly into your installed AI clients, runs the smoke test, and prints the 5 quickstart examples:
+
+- **macOS**:
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/keepliu28/magpie-gemini-desktop/main/install.sh | bash
+  ```
+- **Windows 10/11 (PowerShell — zero Python, zero VS, zero .NET SDK)**:
+  ```powershell
+  irm https://raw.githubusercontent.com/keepliu28/magpie-gemini-desktop/main/install.ps1 | iex
+  ```
+
+> **Runtime Auto-Bootstrap Probe**: Calling `auto`, `dispatch`, or `dispatch_async` from any harness first checks readiness in `~3ms` — automatically compiling missing helpers, launching closed `Gemini.app`/`Gemini.exe`, or popping the exact OS setup prompt if user approval is required.
+
+---
 
 ## How This Differs from Existing Gemini Plugins
 
-Unlike `@magpie-community/opencode-gemini-web-auth` (`gemini-web`), `gemini-mcp-bridge`, and `@arnoldluo/gemini-web-mcp` (all of which target `gemini.google.com` via cookies or Chrome CDP as model providers):
+1. **Official Native Desktop Client Only**: Automates `Gemini.app` (`AXUIElement`) and `Gemini.exe` (`UIAutomation`) — zero reverse proxy, zero `gemini.google.com` cookies or CDP.
+2. **True Local Workspace + Full Toolset**: Native local workspace read/write, 4-slot async pool, Nano Banana 2K, Lyria 3.5 + TTS, 16:9/9:16 MP4 & palette GIF, `google:search`, opt-in `youtube_mcp`, and 100k-file age-ordered cache cleanup.
+3. **Complete Lifecycle Built In**: Client auto-wiring (`http` or `stdio`), 6-step `smoke` test, 5 shared switches, 24h GitHub update checker (`upgrade`), and interactive 5-example `guide`.
 
-1. **Native Official Desktop Client Only**: Automates Google's official `Gemini.app` on macOS (`AXUIElement`) and `Gemini.exe` on Windows 10/11 (`UIAutomation`) in Task Mode.
-2. **Tools Plugin (`kind: "tools"`), Not a Reverse Proxy**: Exposes 8 MCP tools through Magpie's `/mcp/magpie/tools` gateway instead of turning a consumer subscription into a high-frequency `/v1/chat/completions` API relay.
-3. **True Local Workspace + All-Media Offload**: Direct local folder read/write without public `trycloudflare.com` tunnels, 4-slot async dispatch, `.ga-brain` shared taste profiles, Nano Banana 2048px (`image_gen`), Lyria 3.5 (`music_gen`), and native TTS.
-4. **Built-in 100k-File Cache Guard & Self-Healing**: Automatically prunes oldest inactive regenerable caches (`node_modules`, `.next`, `__pycache__`, `target`) above 85,000 files down to 68,000 while strictly protecting source code, `.git`, `.venv`, active workspaces, and live OS processes; auto-dismisses the 100k backup limit dialog and retries Exit Code 13 cleanly.
-5. **Cross-Platform macOS + Windows 10/11 (Zero Python Required)**: Pure Node/Bun runtime + native OS helpers — zero Python, zero Visual Studio, and zero .NET SDK required on Windows (compiles `uia_helper.cs` in ~1s using built-in `.NET Framework csc.exe`).
+---
 
-## Quick Start (Fresh Machine Auto-Onboarding)
+## Exposed MCP Tools (14) & CLI
 
-```bash
-# 1. Install in Magpie
-magpie plugin add magpie-gemini-desktop
-
-# 2. Guided setup (auto-opens missing OS dialogs on macOS & Windows; CI/test safe)
-npx magpie-gemini-desktop setup
-
-# 3. Connect Magpie's MCP gateway to your agent (e.g., Claude Code — live verified):
-claude mcp add --transport http magpie http://127.0.0.1:3425/mcp/magpie/tools
-```
-
-> **Fresh Machine Notes (Zero Python Required)**:
-> - **macOS**: If Xcode CLT (`swiftc`) is missing, `setup` triggers `xcode-select --install`; if `Magpie.app` is not yet approved in Accessibility (and no shared resident daemon is running), `setup` opens **System Settings → Privacy & Security → Accessibility** and reveals `Magpie.app` in Finder for one-click approval.
-> - **Windows 10/11**: **Zero external dependencies** — no Python, no Visual Studio, no .NET SDK. Native `gemini-uia-helper.exe` compiles automatically in ~1s via built-in `.NET Framework csc.exe`.
-
-## Exposed MCP Tools (8)
-
-- `dispatch_async` — Non-blocking 4-slot async dispatch (`<50ms` return with `job_id`).
-- `collect` — Inspect progress or collect completed `result.md` deliverables.
-- `dispatch` — Synchronous dispatch with optional `.ga-brain` profiles (`image`, `media`, `ui`, `research`, `audit`, `code`) and `heavy` deep-thinking mode.
-- `status` — Live 4-slot pool occupancy & helper status.
-- `stats` — 7-day offload telemetry, estimated tokens saved, and 100k file guard status.
-- `heal` — Reap dead-PID locks & ghost pool slots, auto-prepare missing slots on Exit 13, dismiss 100k backup prompt, and prune oldest inactive caches.
-- `doctor` — Zero-quota diagnostics (including shared resident micro-kernel daemon status) and automatic helper compilation.
-- `setup` — Cross-platform (macOS + Windows 10/11) guided onboarding launcher (`dry_run=true` supported).
+- **MCP Tools**: `auto`, `guide`, `smoke`, `upgrade`, `config`, `wire`, `dispatch_async`, `collect`, `dispatch`, `status`, `stats`, `heal`, `doctor`, `setup`.
+- **CLI**:
+  ```bash
+  npx magpie-gemini-desktop install                   # One-click build + client wiring + smoke test + quickstart card
+  npx magpie-gemini-desktop guide --popup             # Show / pop up the 5 quickstart examples
+  npx magpie-gemini-desktop smoke --fix --live        # Full 6-step smoke test & self-heal
+  npx magpie-gemini-desktop upgrade                   # Pull latest GitHub release + rebuild + smoke test
+  npx magpie-gemini-desktop config --enable youtube   # Toggle any of the 5 shared switches
+  ```
 
 ## License & Attribution
 

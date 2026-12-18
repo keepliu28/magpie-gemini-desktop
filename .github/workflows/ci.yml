@@ -19,6 +19,10 @@ jobs:
           node-version: "20"
       - name: Run Magpie plugin contract & zero-Python cross-platform tests
         run: npm test
+      - name: Verify guide, dry-run upgrade, and standalone stdio CLI contracts
+        run: |
+          node bin/magpie-gemini-desktop.mjs guide --json
+          node bin/magpie-gemini-desktop.mjs upgrade --dry-run
       - name: Verify zero-dependency Windows UIA helper compilation (csc.exe)
         if: runner.os == 'Windows'
         shell: pwsh

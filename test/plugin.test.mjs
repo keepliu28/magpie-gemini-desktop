@@ -21,6 +21,12 @@ import {
 } from "../lib/runtime.mjs"
 import { ensureMountUnderLimit } from "../lib/cache-guard.mjs"
 import { isInteractiveDesktopEnv, planOnboardingActions } from "../lib/onboarding.mjs"
+import { inferProfileAndHeavy, routeIntent } from "../lib/router.mjs"
+import { DEFAULT_ROUTING_SWITCHES, loadRoutingConfig, updateRoutingConfig } from "../lib/routing-config.mjs"
+import { detectInstalledClients, resolveMagpieMcpUrl, RULE_START, SLASH_MARKER, wireClients } from "../lib/client-wire.mjs"
+import { buildGuidePayload, formatCliQuickstartBanner, QUICKSTART_EXAMPLES } from "../lib/quickstart.mjs"
+import { compareSemver, evaluateUpdateState, getCachedUpdateNotice, writeUpdateCache } from "../lib/updater.mjs"
+import { runSmokeTest } from "../lib/smoke.mjs"
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, "..")
@@ -50,7 +56,7 @@ test("Magpie check.mjs contract: main exports ONLY plugin functions and valid to
     assert.ok(hooks.tool && typeof hooks.tool === "object", "plugin must expose hooks.tool")
 
     const toolEntries = Object.entries(hooks.tool)
-    assert.equal(toolEntries.length, 8, "expected 8 MCP tools")
+    assert.equal(toolEntries.length, 14, "expected 14 MCP tools")
     for (const [name, def] of toolEntries) {
       assert.match(name, /^[A-Za-z0-9_-]{1,48}$/, `invalid tool name: ${name}`)
       assert.equal(typeof def.description, "string", `${name}: missing description`)
@@ -63,7 +69,7 @@ test("Magpie check.mjs contract: main exports ONLY plugin functions and valid to
   }
 })
 
-test("Magpie page & files contract: page icon inside page/ and listed in package.json files", () => {
+test("Magpie page, icon & Stranger-Ready 6-piece contracts", () => {
   const pg = pkg.magpie?.page
   assert.ok(pg && pg.file && pg.icon, "magpie.page file and icon must be declared")
   const pageDir = path.posix.dirname(path.posix.normalize(pg.file))
@@ -71,9 +77,29 @@ test("Magpie page & files contract: page icon inside page/ and listed in package
   assert.ok(iconNorm.startsWith(pageDir + "/"), `page icon ${pg.icon} must live inside ${pageDir}/`)
   assert.ok(existsSync(path.join(ROOT, pg.file)), `missing ${pg.file}`)
   assert.ok(existsSync(path.join(ROOT, pg.icon)), `missing ${pg.icon}`)
+
+  // Magpie store card avatar (magpie.icon) must match page/icon.svg
+  const storeIcon = String(pkg.magpie?.icon || "")
+  assert.ok(storeIcon.startsWith("data:image/svg+xml;base64,"), "pkg.magpie.icon must be an inline SVG data URI")
+  const decodedSvg = Buffer.from(storeIcon.replace("data:image/svg+xml;base64,", ""), "base64").toString("utf8")
+  assert.equal(decodedSvg, readFileSync(path.join(ROOT, pg.icon), "utf8"), "pkg.magpie.icon must stay synced with page/icon.svg")
+
+  // GitHub visual assets + installers + VERSION
+  assert.ok(existsSync(path.join(ROOT, "docs", "assets", "icon.png")), "missing Nano Banana docs/assets/icon.png")
+  assert.ok(existsSync(path.join(ROOT, "docs", "assets", "hero.png")), "missing Nano Banana docs/assets/hero.png")
+  assert.ok(existsSync(path.join(ROOT, "install.sh")), "missing macOS install.sh")
+  assert.ok(existsSync(path.join(ROOT, "install.ps1")), "missing Windows install.ps1")
+  assert.equal(readFileSync(path.join(ROOT, "VERSION"), "utf8").trim(), pkg.version, "VERSION must match package.json version")
+
+  const readmeZh = readFileSync(path.join(ROOT, "README.md"), "utf8")
+  const readmeEn = readFileSync(path.join(ROOT, "README.en.md"), "utf8")
+  assert.ok(readmeZh.includes("docs/assets/hero.png") && readmeZh.includes("docs/assets/icon.png"))
+  assert.ok(readmeEn.includes("docs/assets/hero.png") && readmeEn.includes("docs/assets/icon.png"))
+
   assert.ok(Array.isArray(pkg.files) && pkg.files.includes("page"), "package.json files must include page")
   assert.ok(pkg.files.includes("index.mjs"), "package.json files must include index.mjs")
   assert.ok(pkg.files.includes("core"), "package.json files must include core")
+  assert.ok(pkg.files.includes("VERSION") && pkg.files.includes("install.sh") && pkg.files.includes("install.ps1"))
 })
 
 test("Magpie registry.mjs contract: PR snippet passes registryProblems rules", () => {
@@ -392,6 +418,322 @@ test("Onboarding anti-popup CI/test guard and macOS/Windows action planner", () 
   assert.deepEqual(winNeedsFolder.map((a) => a.id), ["launch_gemini_app", "guide_connect_folder"])
 })
 
+test("Intent auto-router classifies image/media/ui/audit/research/code, async/heavy, and meta ops without false positives", () => {
+  assert.equal(routeIntent("").action, "overview")
+  assert.equal(routeIntent("看看槽位状态").action, "status")
+  assert.equal(routeIntent("看下7天战报省了多少额度").action, "stats")
+  assert.equal(routeIntent("清理10万文件缓存").action, "heal")
+  assert.equal(routeIntent("体检一下环境").action, "doctor")
+  assert.equal(routeIntent("一键接线探测客户端").action, "wire")
+  assert.equal(routeIntent("job-abc123456").action, "collect")
+  assert.equal(routeIntent("job-abc123456").job_id, "job-abc123456")
+  assert.equal(routeIntent("mgd-20261217185835-6b351f").action, "collect")
+  assert.equal(routeIntent("mgd-20261217185835-6b351f").job_id, "mgd-20261217185835-6b351f")
+
+  const portrait = routeIntent("帮我画个美女")
+  assert.equal(portrait.action, "dispatch")
+  assert.equal(portrait.profile, "image")
+
+  const img = routeIntent("帮我画一张2K科技感封面图保存到 ./cover.png")
+  assert.equal(img.action, "dispatch")
+  assert.equal(img.profile, "image")
+
+  const mediaAsync = routeIntent("后台异步帮我生成一首赛博摇滚 BGM 配乐")
+  assert.equal(mediaAsync.action, "dispatch_async")
+  assert.equal(mediaAsync.profile, "media")
+
+  const auditHeavy = routeIntent("后台彻底做一次全仓安全审计")
+  assert.equal(auditHeavy.action, "dispatch_async")
+  assert.equal(auditHeavy.profile, "audit")
+  assert.equal(auditHeavy.heavy, true)
+
+  const research = routeIntent("调研对比一下市面上主流的 MCP 网关方案")
+  assert.equal(research.action, "dispatch")
+  assert.equal(research.profile, "research")
+
+  // Guard: coding prompt mentioning "status" and "doctor" must NOT be misrouted to meta-action
+  const codeWithMetaWords = routeIntent("帮我写一段测试 status 和 doctor 接口的单元测试")
+  assert.equal(codeWithMetaWords.action, "dispatch")
+  assert.equal(codeWithMetaWords.profile, "code")
+
+  const inferred = inferProfileAndHeavy("Refactor auth middleware and add unit tests")
+  assert.equal(inferred.profile, "code")
+  assert.equal(inferred.heavy, false)
+
+  // Video/GIF, Google Search, YouTube, and 5 shared routing switches
+  const gifRoute = routeIntent("帮我做一个 16:9 的动态 GIF 动图", { switches: DEFAULT_ROUTING_SWITCHES })
+  assert.equal(gifRoute.action, "dispatch")
+  assert.equal(gifRoute.profile, "media")
+  assert.equal(gifRoute.capability, "video_gif")
+
+  const searchRoute = routeIntent("用 Google 搜索一下最新的 Node.js LTS 版本", { switches: DEFAULT_ROUTING_SWITCHES })
+  assert.equal(searchRoute.action, "dispatch")
+  assert.equal(searchRoute.profile, "search")
+  assert.equal(searchRoute.capability, "google_search")
+
+  // YouTube is OFF by default for prompt-injection safety
+  const ytBlocked = routeIntent("总结这个 YouTube 视频 https://youtu.be/dQw4w9WgXcQ", { switches: DEFAULT_ROUTING_SWITCHES })
+  assert.equal(ytBlocked.action, "switch_disabled")
+  assert.equal(ytBlocked.capability, "youtube")
+
+  // Enabling YouTube routes to profile="youtube"
+  const ytEnabled = routeIntent("搜一下 YouTube 上最新的 MCP 教程并总结", {
+    switches: { ...DEFAULT_ROUTING_SWITCHES, youtube: true },
+  })
+  assert.equal(ytEnabled.action, "dispatch")
+  assert.equal(ytEnabled.profile, "youtube")
+
+  // Natural-language switch toggle parsing
+  const toggleOn = routeIntent("开启 YouTube 路由开关")
+  assert.equal(toggleOn.action, "config_set")
+  assert.deepEqual(toggleOn.patch, { youtube: true })
+
+  // Persistent config read/write in isolated temp path
+  const tmpCfg = path.join(mkdtempSync(path.join(os.tmpdir(), "mgd-rcfg-")), "routing_config.json")
+  try {
+    assert.equal(loadRoutingConfig({ configPath: tmpCfg }).switches.youtube, false)
+    const updated = updateRoutingConfig({ youtube: true, google_search: false }, { configPath: tmpCfg })
+    assert.equal(updated.switches.youtube, true)
+    assert.equal(updated.switches.google_search, false)
+    assert.equal(loadRoutingConfig({ configPath: tmpCfg }).switches.youtube, true)
+  } finally {
+    rmSync(path.dirname(tmpCfg), { recursive: true, force: true })
+  }
+})
+
+test("Client auto-detection, one-click wiring, idempotency, conflict protection, and unwire", () => {
+  const fakeHome = mkdtempSync(path.join(os.tmpdir(), "mgd-wire-home-"))
+  try {
+    // Prepare fake Magpie gateway on custom port 3499
+    mkdirSync(path.join(fakeHome, ".config", "magpie"), { recursive: true })
+    writeFileSync(path.join(fakeHome, ".config", "magpie", "gateway.json"), JSON.stringify({ addr: "[::]:3499" }))
+    assert.equal(resolveMagpieMcpUrl({ homeDir: fakeHome, env: {} }), "http://127.0.0.1:3499/mcp/magpie/tools")
+
+    // Prepare fake Claude Code, Codex, Cursor, and Antigravity installations
+    writeFileSync(
+      path.join(fakeHome, ".claude.json"),
+      JSON.stringify({ existingKey: true, mcpServers: { other: { url: "http://localhost:9999" } } }, null, 2)
+    )
+    mkdirSync(path.join(fakeHome, ".claude", "commands"), { recursive: true })
+    writeFileSync(path.join(fakeHome, ".claude", "CLAUDE.md"), "# User Existing Claude Rules\n")
+    // User already has a custom /ga.md — must NOT be clobbered!
+    writeFileSync(path.join(fakeHome, ".claude", "commands", "ga.md"), "# My Custom User /ga Command\n")
+
+    mkdirSync(path.join(fakeHome, ".codex"), { recursive: true })
+    writeFileSync(path.join(fakeHome, ".codex", "config.toml"), '[model_providers.magpie]\nname = "magpie"\n')
+    writeFileSync(path.join(fakeHome, ".codex", "AGENTS.md"), "# Existing Codex Agents\n")
+
+    mkdirSync(path.join(fakeHome, ".cursor"), { recursive: true })
+    writeFileSync(path.join(fakeHome, ".cursor", "mcp.json"), JSON.stringify({ mcpServers: { rea: { command: "rea" } } }, null, 2))
+
+    mkdirSync(path.join(fakeHome, ".gemini", "antigravity"), { recursive: true })
+
+    const noCmd = () => false
+    const detected = detectInstalledClients({ homeDir: fakeHome, env: {}, commandExists: noCmd })
+    assert.deepEqual(detected.unwired_clients.sort(), ["claude-code", "codex", "cursor"])
+    assert.equal(detected.clients.find((c) => c.id === "antigravity")?.native_skip, true)
+
+    // Wire all detected clients
+    const wired = wireClients({ homeDir: fakeHome, env: {}, commandExists: noCmd })
+    assert.equal(wired.ok, true)
+    assert.deepEqual(wired.wired_clients.sort(), ["claude-code", "codex", "cursor"])
+
+    // Verify Claude Code: MCP merged, original key kept, CLAUDE.md appended, custom ga.md preserved!
+    const claudeJson = JSON.parse(readFileSync(path.join(fakeHome, ".claude.json"), "utf8"))
+    assert.equal(claudeJson.existingKey, true)
+    assert.equal(claudeJson.mcpServers.other.url, "http://localhost:9999")
+    assert.equal(claudeJson.mcpServers.magpie.url, "http://127.0.0.1:3499/mcp/magpie/tools")
+    assert.ok(readFileSync(path.join(fakeHome, ".claude", "CLAUDE.md"), "utf8").includes(RULE_START))
+    assert.ok(readFileSync(path.join(fakeHome, ".claude", "commands", "magpie-gemini-desktop.md"), "utf8").includes(SLASH_MARKER))
+    assert.equal(
+      readFileSync(path.join(fakeHome, ".claude", "commands", "ga.md"), "utf8"),
+      "# My Custom User /ga Command\n",
+      "must never overwrite a user-authored /ga.md"
+    )
+    const claudeEntry = wired.results.find((r) => r.id === "claude-code")
+    assert.equal(claudeEntry.slash_skipped_conflicts.length, 1)
+
+    // Verify Codex: TOML section added cleanly, AGENTS.md + skill + prompts written
+    const codexToml = readFileSync(path.join(fakeHome, ".codex", "config.toml"), "utf8")
+    assert.ok(codexToml.includes("[model_providers.magpie]"))
+    assert.ok(codexToml.includes('[mcp_servers.magpie]\nurl = "http://127.0.0.1:3499/mcp/magpie/tools"'))
+    assert.ok(readFileSync(path.join(fakeHome, ".codex", "skills", "magpie-gemini-desktop", "SKILL.md"), "utf8").includes(SLASH_MARKER))
+
+    // Verify Cursor: mcp.json merged, .mdc rule + slash commands written
+    const cursorJson = JSON.parse(readFileSync(path.join(fakeHome, ".cursor", "mcp.json"), "utf8"))
+    assert.equal(cursorJson.mcpServers.rea.command, "rea")
+    assert.equal(cursorJson.mcpServers.magpie.url, "http://127.0.0.1:3499/mcp/magpie/tools")
+    assert.ok(readFileSync(path.join(fakeHome, ".cursor", "rules", "magpie-gemini-desktop.mdc"), "utf8").includes("alwaysApply: true"))
+
+    // Idempotency check: second wire should change nothing
+    const wiredAgain = wireClients({ homeDir: fakeHome, env: {}, commandExists: noCmd })
+    assert.equal(wiredAgain.results.find((r) => r.id === "claude-code").mcp_changed, false)
+    assert.equal(wiredAgain.results.find((r) => r.id === "claude-code").rules_changed, false)
+    assert.equal(wiredAgain.results.find((r) => r.id === "codex").mcp_changed, false)
+
+    // Unwire cleanly removes our blocks/files while preserving user originals
+    const unwired = wireClients({ homeDir: fakeHome, env: {}, unwire: true, commandExists: noCmd })
+    assert.equal(unwired.ok, true)
+    assert.equal(JSON.parse(readFileSync(path.join(fakeHome, ".claude.json"), "utf8")).mcpServers.magpie, undefined)
+    assert.equal(readFileSync(path.join(fakeHome, ".claude", "CLAUDE.md"), "utf8").includes(RULE_START), false)
+    assert.equal(existsSync(path.join(fakeHome, ".claude", "commands", "magpie-gemini-desktop.md")), false)
+    assert.equal(existsSync(path.join(fakeHome, ".claude", "commands", "ga.md")), true, "user custom ga.md must survive unwire")
+    assert.equal(readFileSync(path.join(fakeHome, ".codex", "config.toml"), "utf8").includes("[mcp_servers.magpie]"), false)
+    assert.equal(existsSync(path.join(fakeHome, ".cursor", "rules", "magpie-gemini-desktop.mdc")), false)
+
+    // Standalone zero-Magpie home -> automatically falls back to zero-port stdio MCP
+    const noMagpieHome = mkdtempSync(path.join(os.tmpdir(), "mgd-nomagpie-"))
+    try {
+      writeFileSync(path.join(noMagpieHome, ".claude.json"), JSON.stringify({ mcpServers: {} }, null, 2))
+      mkdirSync(path.join(noMagpieHome, ".codex"), { recursive: true })
+      writeFileSync(path.join(noMagpieHome, ".codex", "config.toml"), "")
+      const stdioWire = wireClients({ homeDir: noMagpieHome, env: {}, commandExists: noCmd })
+      assert.equal(stdioWire.transport, "stdio", "without Magpie installed, wire must auto-select standalone stdio MCP")
+      const cj = JSON.parse(readFileSync(path.join(noMagpieHome, ".claude.json"), "utf8"))
+      assert.equal(cj.mcpServers["magpie-gemini-desktop"]?.type, "stdio")
+      assert.ok(cj.mcpServers["magpie-gemini-desktop"]?.args?.includes("mcp"))
+      const ctoml = readFileSync(path.join(noMagpieHome, ".codex", "config.toml"), "utf8")
+      assert.ok(ctoml.includes("[mcp_servers.magpie_gemini_desktop]"))
+    } finally {
+      rmSync(noMagpieHome, { recursive: true, force: true })
+    }
+  } finally {
+    rmSync(fakeHome, { recursive: true, force: true })
+  }
+})
+
+test("Quickstart 5 examples, updater SemVer notice, guide/smoke routing & standalone stdio MCP protocol", () => {
+  assert.equal(QUICKSTART_EXAMPLES.length, 5)
+  const guide = buildGuidePayload({ version: pkg.version })
+  assert.equal(guide.ok, true)
+  assert.equal(guide.examples.length, 5)
+  const banner = formatCliQuickstartBanner({ installMode: "github", wiredClients: ["claude-code"], transport: "Standalone Stdio MCP", smokeOk: true })
+  assert.ok(banner.includes("5 个常用示范") && banner.includes("smoke --fix --live") && banner.includes("upgrade"))
+
+  assert.equal(routeIntent("怎么用，给我看下例子").action, "guide")
+  assert.equal(routeIntent("弹窗再看一次怎么用").popup, true)
+  assert.equal(routeIntent("跑一次真机冒烟测试").action, "smoke")
+  assert.equal(routeIntent("跑一次真机冒烟测试").live, true)
+  assert.equal(routeIntent("检查更新").action, "upgrade")
+  assert.equal(routeIntent("检查更新").check_only, true)
+  assert.equal(routeIntent("升级插件").check_only, false)
+
+  assert.equal(compareSemver("1.2.0", "1.1.0"), 1)
+  assert.equal(compareSemver("1.1.0", "1.1.0"), 0)
+  const evalHit = evaluateUpdateState({
+    localVersion: "1.1.0",
+    cache: { latestVersion: "1.2.0", lastNotifiedAt: 0 },
+    nowMs: 1_000_000,
+  })
+  assert.equal(evalHit.has_update, true)
+  assert.equal(evalHit.should_notify, true)
+  assert.ok(evalHit.message_zh.includes("1.2.0"))
+
+  const tmpState = mkdtempSync(path.join(os.tmpdir(), "mgd-upd-"))
+  const prevState = process.env.GEMINI_APP_RUN_STATE_DIR
+  process.env.GEMINI_APP_RUN_STATE_DIR = tmpState
+  try {
+    writeUpdateCache({ checkedAt: Date.now(), latestVersion: "9.9.9" }, path.join(tmpState, "magpie_update_cache.json"))
+    const n1 = getCachedUpdateNotice({ stateDir: tmpState, markNotified: true })
+    assert.equal(n1.has_update, true)
+    assert.equal(n1.should_notify, true)
+    const n2 = getCachedUpdateNotice({ stateDir: tmpState, markNotified: true })
+    assert.equal(n2.should_notify, false, "must respect 24h update notification cooldown")
+  } finally {
+    if (prevState === undefined) delete process.env.GEMINI_APP_RUN_STATE_DIR
+    else process.env.GEMINI_APP_RUN_STATE_DIR = prevState
+    rmSync(tmpState, { recursive: true, force: true })
+  }
+
+  // Live zero-port stdio MCP subprocess roundtrip (initialize + tools/list + prompts/list + prompts/get + tools/call guide)
+  const cli = path.join(ROOT, "bin", "magpie-gemini-desktop.mjs")
+  const input = [
+    JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "test", version: "1.0" } } }),
+    JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+    JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "guide", arguments: {} } }),
+    JSON.stringify({ jsonrpc: "2.0", id: 4, method: "prompts/list", params: {} }),
+    JSON.stringify({ jsonrpc: "2.0", id: 5, method: "prompts/get", params: { name: "ga", arguments: { request: "怎么用" } } }),
+  ].join("\n") + "\n"
+  const out = execFileSync(process.execPath, [cli, "mcp"], {
+    input,
+    encoding: "utf8",
+    timeout: 10000,
+    env: { ...process.env, MAGPIE_GEMINI_NO_UPDATE_CHECK: "1" },
+  })
+  const responses = out.trim().split(/\r?\n/).map((line) => JSON.parse(line))
+  assert.equal(responses.length, 5)
+  assert.equal(responses[0].result.serverInfo.name, "magpie-gemini-desktop")
+  assert.ok(responses[0].result.capabilities.prompts)
+  assert.equal(responses[1].result.tools.length, 14)
+  const guideOut = JSON.parse(responses[2].result.content[0].text)
+  assert.equal(guideOut.examples.length, 5)
+  assert.ok(responses[3].result.prompts.some((p) => p.name === "ga"))
+  assert.ok(responses[4].result.messages[0].content.text.includes("怎么用"))
+})
+
+test("Claude Desktop (incl. Claude-3p) and DeepSeek Harness (~/.dsh) wire & unwire cleanly", () => {
+  const fakeHome = mkdtempSync(path.join(os.tmpdir(), "mgd-cd-dsh-"))
+  try {
+    const claudeDir = path.join(fakeHome, "Library", "Application Support", "Claude")
+    const claude3pDir = path.join(fakeHome, "Library", "Application Support", "Claude-3p")
+    const dshDesktopDir = path.join(fakeHome, ".dsh", "profiles", "desktop")
+    mkdirSync(claudeDir, { recursive: true })
+    mkdirSync(claude3pDir, { recursive: true })
+    mkdirSync(dshDesktopDir, { recursive: true })
+    writeFileSync(path.join(claude3pDir, "claude_desktop_config.json"), JSON.stringify({ mcpServers: { rea: { command: "node", args: ["rea.mjs"] } } }, null, 2))
+    writeFileSync(path.join(dshDesktopDir, "cordis.patch.yml"), "- id: ui-theme\n  config:\n    preference: light\n")
+
+    const wired = wireClients({
+      homeDir: fakeHome,
+      platform: "darwin",
+      env: {},
+      commandExists: () => false,
+    })
+    assert.equal(wired.ok, true)
+    assert.ok(wired.wired_clients.includes("claude-desktop"))
+    assert.ok(wired.wired_clients.includes("deepseek-harness"))
+
+    const cfg3p = JSON.parse(readFileSync(path.join(claude3pDir, "claude_desktop_config.json"), "utf8"))
+    assert.ok(cfg3p.mcpServers.rea, "existing Claude-3p MCP server preserved")
+    assert.ok(cfg3p.mcpServers["magpie-gemini-desktop"], "Claude-3p wired with stdio MCP")
+    assert.ok(existsSync(path.join(fakeHome, ".claude", "skills", "ga", "SKILL.md")))
+    assert.ok(readFileSync(path.join(fakeHome, ".claude", "skills", "ga", "SKILL.md"), "utf8").includes("name: ga"))
+
+    const dshYaml = readFileSync(path.join(dshDesktopDir, "cordis.patch.yml"), "utf8")
+    assert.ok(dshYaml.includes("@deepseek-ai/dsh-mcp-client"))
+    assert.ok(dshYaml.includes('serverName: "magpie-gemini-desktop"'))
+    assert.ok(existsSync(path.join(fakeHome, ".dsh", "skills", "ga", "SKILL.md")))
+
+    const det = detectInstalledClients({ homeDir: fakeHome, platform: "darwin", env: {}, commandExists: () => false })
+    assert.equal(det.clients.find((c) => c.id === "claude-desktop").fully_wired, true)
+    assert.equal(det.clients.find((c) => c.id === "deepseek-harness").fully_wired, true)
+
+    const unwired = wireClients({
+      homeDir: fakeHome,
+      platform: "darwin",
+      env: {},
+      unwire: true,
+      commandExists: () => false,
+    })
+    assert.equal(unwired.ok, true)
+    const cfg3pAfter = JSON.parse(readFileSync(path.join(claude3pDir, "claude_desktop_config.json"), "utf8"))
+    assert.equal(cfg3pAfter.mcpServers["magpie-gemini-desktop"], undefined)
+    assert.ok(cfg3pAfter.mcpServers.rea)
+    assert.ok(!readFileSync(path.join(dshDesktopDir, "cordis.patch.yml"), "utf8").includes("magpie-gemini-desktop-mcp"))
+    assert.equal(existsSync(path.join(fakeHome, ".dsh", "skills", "ga", "SKILL.md")), false)
+  } finally {
+    rmSync(fakeHome, { recursive: true, force: true })
+  }
+})
+
+test("Smoke test suite runs structured checks cleanly", async () => {
+  const res = await runSmokeTest({ dir: ROOT, fix: false, live: false, skipUpdateCheck: true })
+  assert.equal(typeof res.ok, "boolean")
+  assert.equal(res.total_steps, 5)
+  assert.equal(res.steps[0].id, "runtime_zero_python")
+  assert.equal(res.steps[0].ok, true)
+})
+
 test("Zero-leak privacy scan across all repository files", () => {
   // Check tracked + untracked non-ignored files
   const out = execFileSync("git", ["-C", ROOT, "ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
@@ -411,6 +753,7 @@ test("Zero-leak privacy scan across all repository files", () => {
   const leaks = []
   for (const rel of files) {
     if (rel === "test/plugin.test.mjs") continue
+    if (/\.(png|jpg|jpeg|webp|gif|ico)$/i.test(rel)) continue
     const full = path.join(ROOT, rel)
     if (!existsSync(full)) continue
     const content = readFileSync(full, "utf8")
