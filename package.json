@@ -5,7 +5,7 @@
   "type": "module",
   "main": "./index.mjs",
   "bin": {
-    "magpie-gemini-desktop": "./bin/magpie-gemini-desktop.mjs"
+    "magpie-gemini-desktop": "bin/magpie-gemini-desktop.mjs"
   },
   "files": [
     "index.mjs",
