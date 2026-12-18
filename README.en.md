@@ -45,6 +45,7 @@ Once installed, restart your client and speak naturally **or** type `/ga <anythi
 ## Install & Quick Start
 
 ### Option A — Install inside Magpie
+This repository is tagged with the **`magpie-plugin`** GitHub topic and appears in Magpie's Plugins tab under **"Unofficial, on GitHub"** once published to npm, or install via CLI:
 ```bash
 magpie plugin add magpie-gemini-desktop
 ```
@@ -84,6 +85,25 @@ Don't use Magpie? The standalone installer automatically wires **zero-port `stdi
   npx magpie-gemini-desktop smoke --fix --live        # Full 6-step smoke test & self-heal
   npx magpie-gemini-desktop upgrade                   # Pull latest GitHub release + rebuild + smoke test
   npx magpie-gemini-desktop config --enable youtube   # Toggle any of the 5 shared switches
+  ```
+
+## Native Helper Provenance & Verification
+
+This package ships **no prebuilt opaque binaries**. All native desktop bridge source code is open-source in this repository and compiled locally on your machine:
+
+- **Open-source helper code**:
+  - macOS: [`core/ax_helper.swift`](core/ax_helper.swift) (official macOS Accessibility `AXUIElement` API, zero outbound network calls)
+  - Windows 10/11: [`core/uia_helper.cs`](core/uia_helper.cs) (built-in Windows `.NET Framework` `UIAutomationClient` API, zero outbound network calls)
+- **Helper binary resolution order**:
+  1. Explicit user override via `GEMINI_DESKTOP_HELPER_BIN` (point to your own audited & compiled binary);
+  2. Local build output in `~/.local/share/magpie-gemini-desktop/bin/` (compiled from `core/` via local `swiftc` or `csc.exe`);
+  3. Existing local `~/.local/share/antigravity-turbo/` or `geminidock` helper if already installed.
+- **How to audit and verify**:
+  ```bash
+  # 1. Inspect helper source and check SHA-256 digests
+  shasum -a 256 core/ax_helper.swift core/uia_helper.cs
+  # 2. Verify the exact helper path resolved and live Gemini Desktop connectivity
+  npx magpie-gemini-desktop doctor
   ```
 
 ## License & Attribution

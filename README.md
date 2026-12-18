@@ -46,8 +46,8 @@
 ## 安装与上手（2 种装法任选）
 
 ### 方式 A：通过 Magpie（喜鹊）安装（推荐给 Magpie 用户）
+本仓库已标记 **`magpie-plugin`** topic，在 Magpie 插件页「**非官方，来自 GitHub**」中搜索 `magpie-gemini-desktop` 即可直接安装，或运行：
 ```bash
-# 从 npm 安装（发布后）或本地仓库安装
 magpie plugin add magpie-gemini-desktop
 ```
 - 首次加载会自动编译原生桌面驱动（macOS Swift / Windows 内置 `.NET csc.exe`）、启动共享常驻微内核；
@@ -117,8 +117,29 @@ npx magpie-gemini-desktop wire --unwire             # 随时一键干净撤回�
 
 ---
 
+## 原生 Helper 来源与用户自检校验
+
+本插件**不分发任何预编译闭源二进制**，所有桌面端原生驱动源码均开源在本仓库中，并仅在本机离线编译使用：
+
+- **开源源码位置**：
+  - macOS：[`core/ax_helper.swift`](core/ax_helper.swift)（调用系统原生 `AXUIElement` 辅助功能接口，零网络请求）
+  - Windows 10/11：[`core/uia_helper.cs`](core/uia_helper.cs)（调用系统内置 `.NET Framework` `UIAutomationClient` 接口，零网络请求）
+- **解析与编译路径优先级**：
+  1. 环境变量 `GEMINI_DESKTOP_HELPER_BIN`（支持用户指定自己审阅并手工编译的可执行文件）；
+  2. 本插件本地编译产物：`~/.local/share/magpie-gemini-desktop/bin/`（首次运行由系统 `swiftc` / `csc.exe` 源码编译）；
+  3. 自动复用本机已安装的 `~/.local/share/antigravity-turbo/` 或 `geminidock` helper（若已存在）。
+- **如何自己检查与验证**：
+  ```bash
+  # 1. 审阅源码并校验文件哈希
+  shasum -a 256 core/ax_helper.swift core/uia_helper.cs
+  # 2. 查看当前实际加载的 helper 路径、权限与桌面端连通状态
+  npx magpie-gemini-desktop doctor
+  ```
+
+---
+
 ## 合规与开源传承
 
 - 本项目基于 MIT 协议开源，核心桌面驱动传承自 [Antigravity Turbo](https://github.com/keepliu28/antigravity-turbo)（MIT）与 [hejingzhouai/geminidock](https://github.com/hejingzhouai/geminidock)（MIT），完整版权致谢见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
 - 仅限个人合规订阅额度内提效使用，严禁用于多账号绕限流或高频刷量。
-- 提交至 Magpie 官方社区商店见 [docs/MAGPIE_REGISTRY_PR.md](docs/MAGPIE_REGISTRY_PR.md)。
+- 自助上架说明：本仓库已按 Magpie 社区最新规则（`magpie-community/plugins#2727`）在根目录维护 `package.json` 并添加 `magpie-plugin` topic，由作者自主维护发布。
