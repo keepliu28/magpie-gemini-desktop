@@ -1,0 +1,53 @@
+name: Publish to npm (OIDC Trusted Publisher)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "package.json"
+      - "VERSION"
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Ensure latest npm for OIDC trusted publishing
+        run: npm install -g npm@latest
+
+      - name: Run full test suite & verify tarball
+        run: |
+          npm test
+          npm pack --dry-run
+
+      - name: Check if version is already published on npm
+        id: check
+        run: |
+          NAME=$(node -p "require('./package.json').name")
+          VER=$(node -p "require('./package.json').version")
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          if npm view "${NAME}@${VER}" version --registry=https://registry.npmjs.org/ >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "✅ ${NAME}@${VER} is already published on npm. Skipping publish."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "🚀 ${NAME}@${VER} not on npm yet. Ready to publish."
+          fi
+
+      - name: Publish to npm via OIDC Trusted Publisher
+        if: steps.check.outputs.exists == 'false'
+        run: npm publish --provenance --access public --registry=https://registry.npmjs.org/
