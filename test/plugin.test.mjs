@@ -771,6 +771,27 @@ test("Smoke test suite runs structured checks cleanly", async () => {
   assert.equal(res.steps[0].ok, true)
 })
 
+test("Windows uia_helper.cs compatibility guards (headless daemon, ArrayList bridge_roots, no SendKeys deadlock, v1.1 parity)", () => {
+  const uiaSrc = readFileSync(path.join(ROOT, "core", "uia_helper.cs"), "utf8")
+  assert.equal(/SendKeys\.SendWait/.test(uiaSrc), false, "Must use Win32 keybd_event instead of SendKeys.SendWait")
+  assert.equal(/as object\[\]/.test(uiaSrc), false, "Must use System.Collections.IList for JavaScriptSerializer arrays")
+  assert.match(uiaSrc, /try\s*\{\s*Console\.OutputEncoding/, "Console.OutputEncoding must be wrapped in try/catch for detached daemon")
+  assert.match(uiaSrc, /try\s*\{\s*Console\.InputEncoding/, "Console.InputEncoding must be wrapped in try/catch for detached daemon")
+  assert.match(uiaSrc, /GetLastInputInfo/, "Must use Win32 GetLastInputInfo for user-idle-sec")
+  assert.match(uiaSrc, /case "user-idle-sec":/, "Must expose user-idle-sec subcommand")
+  assert.match(uiaSrc, /case "delete-conv":/, "Must expose delete-conv subcommand")
+  assert.match(uiaSrc, /"--force-new"/, "Must support dispatch --force-new")
+  assert.match(uiaSrc, /"stale_conv_ids"/, "Must report stale_conv_ids in dispatch")
+  assert.match(uiaSrc, /MaxAllowedServerInstances/, "Named Pipe daemon must allow concurrent instances")
+  assert.match(uiaSrc, /UiWriteLock/, "Named Pipe daemon must isolate write lock from read/ping probes")
+
+  const smokeSrc = readFileSync(path.join(ROOT, "lib", "smoke.mjs"), "utf8")
+  assert.match(smokeSrc, /backend_mode === "uia_bridge"/, "smoke.mjs must handle Windows uia_bridge auto-registration")
+
+  const healSrc = readFileSync(path.join(ROOT, "lib", "pool-heal.mjs"), "utf8")
+  assert.match(healSrc, /idle_sec\s*\?\?\s*idleProbe\.data\?\.user_idle_sec/, "pool-heal must accept both idle_sec and user_idle_sec")
+})
+
 test("Zero-leak privacy scan across all repository files", () => {
   // Check tracked + untracked non-ignored files
   const out = execFileSync("git", ["-C", ROOT, "ls-files", "-z", "--cached", "--others", "--exclude-standard"], {

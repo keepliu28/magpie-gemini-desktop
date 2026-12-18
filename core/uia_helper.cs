@@ -41,6 +41,25 @@ namespace AntigravityTurbo
         public const int SW_RESTORE = 9;
         public const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
         public const uint MOUSEEVENTF_LEFTUP = 0x0004;
+        public const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
+        public const uint MOUSEEVENTF_RIGHTUP = 0x0010;
+        public const uint DESKTOP_READOBJECTS = 0x0001;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct LASTINPUTINFO
+        {
+            public uint cbSize;
+            public uint dwTime;
+        }
+
+        [DllImport("user32.dll")]
+        public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool CloseDesktop(IntPtr hDesktop);
 
         [StructLayout(LayoutKind.Sequential)]
         public struct RECT
@@ -75,6 +94,15 @@ namespace AntigravityTurbo
         [DllImport("user32.dll")]
         public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
 
+        public const uint KEYEVENTF_KEYUP = 0x0002;
+        public const byte VK_CONTROL = 0x11;
+        public const byte VK_RETURN = 0x0D;
+        public const byte VK_A = 0x41;
+        public const byte VK_V = 0x56;
+
+        [DllImport("user32.dll")]
+        public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         public static extern IntPtr SendMessageTimeout(
             IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam,
@@ -100,12 +128,18 @@ namespace AntigravityTurbo
         private static readonly string[] OpenSidebarNames = { "打开边栏", "展开菜单", "Open sidebar", "Main menu", "Expand menu" };
         private static readonly string[] CopyButtonNames = { "复制", "复制回答", "Copy", "Copy response" };
         private static readonly string[] AllowButtonNames = { "允许", "Allow", "继续", "Continue", "确认", "Confirm" };
+        private static readonly string[] MoreOptionsNames = { "更多选项", "更多操作", "更多", "对话选项", "More options", "More actions", "More", "Options", "Conversation actions" };
+        private static readonly string[] DeleteMenuNames = { "删除", "删除对话", "Delete", "Delete chat", "Remove" };
+        private static readonly string[] DeleteConfirmNames = { "删除", "确认删除", "Delete", "Confirm delete", "确认", "Confirm" };
+        private static readonly string[] CancelButtonNames = { "取消", "Cancel", "关闭", "Close" };
+        private static readonly object UiWriteLock = new object();
+        private static volatile bool DaemonStopping = false;
 
         [STAThread]
         public static int Main(string[] args)
         {
-            Console.OutputEncoding = new UTF8Encoding(false);
-            Console.InputEncoding = new UTF8Encoding(false);
+            try { Console.OutputEncoding = new UTF8Encoding(false); } catch { }
+            try { Console.InputEncoding = new UTF8Encoding(false); } catch { }
             try { Native.SetProcessDPIAware(); } catch { }
 
             if (args.Length == 0)
@@ -151,6 +185,10 @@ namespace AntigravityTurbo
                         return CmdSelfTestPaths(args);
                     case "list-sidebar":
                         return CmdListSidebar();
+                    case "user-idle-sec":
+                        return CmdUserIdleSec();
+                    case "delete-conv":
+                        return CmdDeleteConv(args);
                     case "daemon":
                         return CmdDaemon(args);
                     default:
@@ -307,6 +345,41 @@ namespace AntigravityTurbo
             }
         }
 
+        private static double GetUserIdleSec()
+        {
+            try
+            {
+                var lii = new Native.LASTINPUTINFO();
+                lii.cbSize = (uint)Marshal.SizeOf(typeof(Native.LASTINPUTINFO));
+                if (Native.GetLastInputInfo(ref lii))
+                {
+                    uint nowTick = unchecked((uint)Environment.TickCount);
+                    uint elapsedMs = unchecked(nowTick - lii.dwTime);
+                    return Math.Round(elapsedMs / 1000.0, 2);
+                }
+            }
+            catch { }
+            return 0.0;
+        }
+
+        private static bool IsScreenLocked()
+        {
+            try
+            {
+                IntPtr hDesk = Native.OpenInputDesktop(0, false, Native.DESKTOP_READOBJECTS);
+                if (hDesk != IntPtr.Zero)
+                {
+                    Native.CloseDesktop(hDesk);
+                    return false;
+                }
+                int err = Marshal.GetLastWin32Error();
+                // ERROR_ACCESS_DENIED (5) indicates secure desktop / lock screen / UAC
+                if (err == 5) return true;
+            }
+            catch { }
+            return false;
+        }
+
         private static AutomationElement GetGeminiRootElement(out IntPtr hwnd, bool wakeUia = true)
         {
             hwnd = IntPtr.Zero;
@@ -315,22 +388,30 @@ namespace AntigravityTurbo
             hwnd = proc.MainWindowHandle;
             if (hwnd == IntPtr.Zero) return null;
 
-            if (wakeUia)
-            {
-                IntPtr res;
-                Native.SendMessageTimeout(hwnd, Native.WM_GETOBJECT, IntPtr.Zero, new IntPtr(-4), Native.SMTO_ABORTIFHUNG, 1000, out res);
-                Thread.Sleep(250);
-            }
             var root = AutomationElement.FromHandle(hwnd);
             if (root != null && wakeUia)
             {
-                // Verify renderer web area is awake; if not, wait briefly and re-poke once.
-                var docs = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document));
-                if (docs == null || docs.Count == 0)
+                if (Native.IsIconic(hwnd))
                 {
-                    IntPtr res2;
-                    Native.SendMessageTimeout(hwnd, Native.WM_GETOBJECT, IntPtr.Zero, new IntPtr(-4), Native.SMTO_ABORTIFHUNG, 1000, out res2);
-                    Thread.Sleep(700);
+                    // Minimized Electron/Chromium windows hide the main webview; restore before UIA lookup
+                    Native.ShowWindow(hwnd, Native.SW_RESTORE);
+                    Thread.Sleep(500);
+                    root = AutomationElement.FromHandle(hwnd);
+                }
+                // Fast check via FindFirst (stops at first Document instead of scanning entire tree)
+                var doc = root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document));
+                if (doc == null)
+                {
+                    IntPtr res;
+                    Native.SendMessageTimeout(hwnd, Native.WM_GETOBJECT, IntPtr.Zero, new IntPtr(-4), Native.SMTO_ABORTIFHUNG, 1000, out res);
+                    Thread.Sleep(250);
+                    doc = root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document));
+                    if (doc == null)
+                    {
+                        IntPtr res2;
+                        Native.SendMessageTimeout(hwnd, Native.WM_GETOBJECT, IntPtr.Zero, new IntPtr(-4), Native.SMTO_ABORTIFHUNG, 1000, out res2);
+                        Thread.Sleep(700);
+                    }
                 }
             }
             return root;
@@ -412,7 +493,7 @@ namespace AntigravityTurbo
                 if (Regex.IsMatch(s, @"^[a-zA-Z]:[\\/]")) acc.Add(s);
                 return;
             }
-            var arr = node as object[];
+            var arr = node as System.Collections.IList;
             if (arr != null)
             {
                 foreach (var item in arr) ExtractFolderPaths(item, acc);
@@ -447,7 +528,7 @@ namespace AntigravityTurbo
                 if (File.Exists(f))
                 {
                     var obj = Json.Deserialize<Dictionary<string, object>>(File.ReadAllText(f, Encoding.UTF8));
-                    var arr = (obj != null && obj.ContainsKey("roots")) ? (obj["roots"] as object[]) : null;
+                    var arr = (obj != null && obj.ContainsKey("roots")) ? (obj["roots"] as System.Collections.IList) : null;
                     if (arr != null)
                     {
                         foreach (var item in arr)
@@ -686,11 +767,16 @@ namespace AntigravityTurbo
         private static List<SidebarConv> ListSidebarConversations(AutomationElement root)
         {
             var list = new List<SidebarConv>();
+            Rect wr = SafeRect(root);
+            double sidebarMaxX = (!wr.IsEmpty && !double.IsInfinity(wr.Left)) ? (wr.Left + 440.0) : double.PositiveInfinity;
             var links = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink));
             if (links == null) return list;
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (AutomationElement lk in links)
             {
+                Rect lr = SafeRect(lk);
+                // Skip hyperlinks inside the main chat transcript area (right of sidebar)
+                if (!lr.IsEmpty && !double.IsInfinity(lr.Left) && lr.Left > sidebarMaxX) continue;
                 string val = SafeValue(lk);
                 if (string.IsNullOrEmpty(val)) continue;
                 var m = ConvUrlRegex.Match(val);
@@ -704,10 +790,61 @@ namespace AntigravityTurbo
                     Title = SafeName(lk),
                     Url = val,
                     Element = lk,
-                    Rect = SafeRect(lk),
+                    Rect = lr,
                 });
             }
             return list;
+        }
+
+        private static AutomationElement GetComposerContainer(AutomationElement root)
+        {
+            var edit = FindComposerEdit(root);
+            if (edit == null) return null;
+            AutomationElement cur = edit;
+            try
+            {
+                var walker = TreeWalker.ControlViewWalker;
+                for (int i = 0; i < 3; i++)
+                {
+                    var parent = walker.GetParent(cur);
+                    if (parent == null || parent.Equals(root) || parent.Equals(AutomationElement.RootElement)) break;
+                    cur = parent;
+                }
+            }
+            catch { }
+            return cur;
+        }
+
+        private static AutomationElement FindComposerButton(AutomationElement root, string[] names)
+        {
+            // Fast path: search inside composer container first (O(1), avoids scanning chat history)
+            var container = GetComposerContainer(root);
+            if (container != null)
+            {
+                var btn = FindByControlAndNames(container, ControlType.Button, names);
+                if (btn != null) return btn;
+            }
+            // Fallback: bounded scan of buttons near the bottom composer bar
+            Rect wr = SafeRect(root);
+            double minY = (!wr.IsEmpty && !double.IsInfinity(wr.Bottom)) ? (wr.Bottom - 300.0) : double.NegativeInfinity;
+            var allBtns = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+            if (allBtns == null) return null;
+            AutomationElement fallback = null;
+            int scanned = 0;
+            foreach (AutomationElement el in allBtns)
+            {
+                if (++scanned > 450) break;
+                Rect r = SafeRect(el);
+                if (!r.IsEmpty && !double.IsInfinity(r.Top) && r.Top < minY) continue;
+                string nm = SafeName(el);
+                if (string.IsNullOrWhiteSpace(nm)) continue;
+                foreach (var c in names)
+                {
+                    if (nm.Trim().Equals(c, StringComparison.OrdinalIgnoreCase)) return el;
+                }
+                if (fallback == null && NameMatchesAny(nm, names)) fallback = el;
+            }
+            return fallback;
         }
 
         private static AutomationElement FindComposerEdit(AutomationElement root)
@@ -762,12 +899,16 @@ namespace AntigravityTurbo
             try
             {
                 bool foundCard = false;
+                Rect wr = SafeRect(root);
+                // Bounded reverse scan: backup prompt always appears near the bottom/latest message
                 var texts = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text));
                 if (texts != null)
                 {
-                    foreach (AutomationElement t in texts)
+                    int checkedCount = 0;
+                    for (int i = texts.Count - 1; i >= 0 && checkedCount < 160; i--)
                     {
-                        if (TextIndicatesBackupLimit(SafeName(t)))
+                        checkedCount++;
+                        if (TextIndicatesBackupLimit(SafeName(texts[i])))
                         {
                             foundCard = true;
                             break;
@@ -779,29 +920,27 @@ namespace AntigravityTurbo
                     var links = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink));
                     if (links != null)
                     {
-                        foreach (AutomationElement lk in links)
+                        int checkedCount = 0;
+                        for (int i = links.Count - 1; i >= 0 && checkedCount < 80; i--)
                         {
-                            string ln = SafeName(lk);
-                            if (TextIndicatesBackupLimit(ln) || ln.IndexOf("settings", StringComparison.OrdinalIgnoreCase) >= 0)
+                            checkedCount++;
+                            string ln = SafeName(links[i]);
+                            if (TextIndicatesBackupLimit(ln))
                             {
-                                // Only match settings link when paired with Continue button in main pane
-                                if (TextIndicatesBackupLimit(ln))
-                                {
-                                    foundCard = true;
-                                    break;
-                                }
+                                foundCard = true;
+                                break;
                             }
                         }
                     }
                 }
                 if (!foundCard) return false;
 
-                Rect wr = SafeRect(root);
                 var allBtns = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
                 if (allBtns != null)
                 {
-                    foreach (AutomationElement b in allBtns)
+                    for (int i = allBtns.Count - 1; i >= 0; i--)
                     {
+                        AutomationElement b = allBtns[i];
                         string bn = SafeName(b).Trim();
                         if (bn.Equals("继续", StringComparison.OrdinalIgnoreCase) ||
                             bn.Equals("Continue", StringComparison.OrdinalIgnoreCase) ||
@@ -827,10 +966,28 @@ namespace AntigravityTurbo
 
         private static bool HasStopButton(AutomationElement root)
         {
-            var btn = FindByControlAndNames(root, ControlType.Button, StopButtonNames);
+            var btn = FindComposerButton(root, StopButtonNames);
             if (btn == null) return false;
             Rect r = SafeRect(btn);
             return !r.IsEmpty && !double.IsInfinity(r.Width) && r.Width > 0 && r.Height > 0;
+        }
+
+        private static void SendCtrlKey(byte vk)
+        {
+            Native.keybd_event(Native.VK_CONTROL, 0, 0, UIntPtr.Zero);
+            Thread.Sleep(25);
+            Native.keybd_event(vk, 0, 0, UIntPtr.Zero);
+            Thread.Sleep(25);
+            Native.keybd_event(vk, 0, Native.KEYEVENTF_KEYUP, UIntPtr.Zero);
+            Thread.Sleep(20);
+            Native.keybd_event(Native.VK_CONTROL, 0, Native.KEYEVENTF_KEYUP, UIntPtr.Zero);
+        }
+
+        private static void SendEnterKey()
+        {
+            Native.keybd_event(Native.VK_RETURN, 0, 0, UIntPtr.Zero);
+            Thread.Sleep(25);
+            Native.keybd_event(Native.VK_RETURN, 0, Native.KEYEVENTF_KEYUP, UIntPtr.Zero);
         }
 
         private static bool InputPromptAndSend(AutomationElement root, IntPtr hwnd, string prompt)
@@ -882,9 +1039,9 @@ namespace AntigravityTurbo
                 {
                     Clipboard.SetText(prompt);
                     Thread.Sleep(80);
-                    SendKeys.SendWait("^a");
+                    SendCtrlKey(Native.VK_A);
                     Thread.Sleep(60);
-                    SendKeys.SendWait("^v");
+                    SendCtrlKey(Native.VK_V);
                     Thread.Sleep(350);
                     pasted = true;
                 }
@@ -902,7 +1059,7 @@ namespace AntigravityTurbo
             if (!pasted) return false;
 
             // Click Send button if visible, else Enter
-            var sendBtn = FindByControlAndNames(root, ControlType.Button, SendButtonNames);
+            var sendBtn = FindComposerButton(root, SendButtonNames);
             if (sendBtn != null)
             {
                 if (ActivateElement(sendBtn, hwnd, true))
@@ -912,7 +1069,7 @@ namespace AntigravityTurbo
                 }
             }
             EnsureWindowVisible(hwnd);
-            SendKeys.SendWait("{ENTER}");
+            SendEnterKey();
             Thread.Sleep(350);
             return true;
         }
@@ -1368,6 +1525,7 @@ namespace AntigravityTurbo
             string dir = GetArg(args, "--dir", "");
             string prompt = ReadPromptArg(args);
             string mountDir = GetArg(args, "--mount-dir", "");
+            bool forceNew = HasFlag(args, "--force-new");
             var preferred = GetMultiArg(args, "--preferred-conv");
             var excluded = new HashSet<string>(GetMultiArg(args, "--exclude-conv"), StringComparer.OrdinalIgnoreCase);
 
@@ -1390,14 +1548,21 @@ namespace AntigravityTurbo
             string chosenConvId = "";
             string dispatchMode = "new_menu";
             string prevResponseText = "";
+            var staleConvIds = new List<string>();
 
-            // Try reusing preferred idle conversation
-            foreach (var prefId in preferred)
+            // Try reusing preferred idle conversation unless --force-new is explicitly set
+            if (!forceNew)
             {
-                if (excluded.Contains(prefId)) continue;
-                var match = convs.FirstOrDefault(c => c.ConvId.Equals(prefId, StringComparison.OrdinalIgnoreCase));
-                if (match != null)
+                foreach (var prefId in preferred)
                 {
+                    if (excluded.Contains(prefId)) continue;
+                    var match = convs.FirstOrDefault(c => c.ConvId.Equals(prefId, StringComparison.OrdinalIgnoreCase));
+                    if (match == null)
+                    {
+                        // Preferred pool slot no longer exists in sidebar -> report as stale ghost slot
+                        if (!staleConvIds.Contains(prefId)) staleConvIds.Add(prefId);
+                        continue;
+                    }
                     ActivateElement(match.Element, hwnd, true);
                     Thread.Sleep(800);
                     DismissBackupLimitPromptInRoot(root, hwnd);
@@ -1411,7 +1576,7 @@ namespace AntigravityTurbo
                 }
             }
 
-            // Otherwise create a fresh conversation
+            // Otherwise create a fresh 0-turn conversation (always taken when --force-new is set)
             if (string.IsNullOrEmpty(chosenConvId))
             {
                 var newChat = FindByControlAndNames(root, ControlType.Hyperlink, NewChatNames)
@@ -1432,7 +1597,10 @@ namespace AntigravityTurbo
             if (!InputPromptAndSend(root, hwnd, prompt))
             {
                 RestoreForeground(prevHwnd);
-                return Emit(14, false, "Failed to input or send prompt to Gemini Desktop App", null);
+                return Emit(14, false, "Failed to input or send prompt to Gemini Desktop App", new Dictionary<string, object>
+                {
+                    { "stale_conv_ids", staleConvIds },
+                });
             }
             Thread.Sleep(350);
             bool backupSkipped = DismissBackupLimitPromptInRoot(root, hwnd);
@@ -1462,6 +1630,7 @@ namespace AntigravityTurbo
                     { "conv_id", "" },
                     { "mount_dir", mountCanon },
                     { "dispatch_mode", dispatchMode },
+                    { "stale_conv_ids", staleConvIds },
                     { "desktop_restored", true },
                 });
             }
@@ -1475,6 +1644,8 @@ namespace AntigravityTurbo
                 { "mount_dir", mountCanon },
                 { "folder_mode", folderMode },
                 { "dispatch_mode", dispatchMode },
+                { "force_new", forceNew },
+                { "stale_conv_ids", staleConvIds },
                 { "prev_response_text", prevResponseText },
                 { "foreground_sec", Math.Round(t0.Elapsed.TotalSeconds, 2) },
                 { "desktop_restored", true },
@@ -1767,6 +1938,273 @@ namespace AntigravityTurbo
             });
         }
 
+        private static int CmdUserIdleSec()
+        {
+            double idleSec = GetUserIdleSec();
+            bool locked = IsScreenLocked();
+            return Emit(0, true, "ok", new Dictionary<string, object>
+            {
+                { "idle_sec", idleSec },
+                { "user_idle_sec", idleSec },
+                { "screen_locked", locked },
+            });
+        }
+
+        private static AutomationElement FindDeleteActionInMenu(AutomationElement root)
+        {
+            var menuItems = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem));
+            if (menuItems != null)
+            {
+                foreach (AutomationElement mi in menuItems)
+                {
+                    if (NameMatchesAny(SafeName(mi), DeleteMenuNames)) return mi;
+                }
+            }
+            var btns = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+            if (btns != null)
+            {
+                foreach (AutomationElement b in btns)
+                {
+                    string nm = SafeName(b).Trim();
+                    if (NameMatchesAny(nm, CancelButtonNames)) continue;
+                    foreach (var d in DeleteMenuNames)
+                    {
+                        if (nm.Equals(d, StringComparison.OrdinalIgnoreCase)) return b;
+                    }
+                }
+            }
+            return null;
+        }
+
+        private static AutomationElement FindDeleteConfirmButton(AutomationElement root)
+        {
+            Rect wr = SafeRect(root);
+            var btns = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+            if (btns == null) return null;
+            AutomationElement fallback = null;
+            for (int i = btns.Count - 1; i >= 0; i--)
+            {
+                AutomationElement b = btns[i];
+                string nm = SafeName(b).Trim();
+                if (string.IsNullOrEmpty(nm) || NameMatchesAny(nm, CancelButtonNames)) continue;
+                bool matched = false;
+                foreach (var c in DeleteConfirmNames)
+                {
+                    if (nm.Equals(c, StringComparison.OrdinalIgnoreCase))
+                    {
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) continue;
+                Rect r = SafeRect(b);
+                // Prefer dialog confirmation buttons inside the main content area (not sidebar)
+                if (!r.IsEmpty && !double.IsInfinity(r.Left) && !wr.IsEmpty && r.Left > wr.Left + 220)
+                {
+                    return b;
+                }
+                if (fallback == null) fallback = b;
+            }
+            return fallback;
+        }
+
+        private static int CmdDeleteConv(string[] args)
+        {
+            string convId = GetArg(args, "--conv-id", "");
+            if (string.IsNullOrWhiteSpace(convId))
+            {
+                return Emit(2, false, "Missing --conv-id", new Dictionary<string, object>
+                {
+                    { "conv_id", convId },
+                    { "deleted", false },
+                });
+            }
+
+            IntPtr prevHwnd = Native.GetForegroundWindow();
+            IntPtr hwnd;
+            var root = GetGeminiRootElement(out hwnd, true);
+            if (root == null)
+            {
+                return Emit(11, false, "Gemini Desktop App main window not found", new Dictionary<string, object>
+                {
+                    { "conv_id", convId },
+                    { "deleted", false },
+                });
+            }
+
+            EnsureSidebarExpanded(root, hwnd);
+            var convs = ListSidebarConversations(root);
+            var target = convs.FirstOrDefault(c => c.ConvId.Equals(convId, StringComparison.OrdinalIgnoreCase));
+            if (target == null)
+            {
+                return Emit(0, true, "Conversation not found in sidebar (already absent)", new Dictionary<string, object>
+                {
+                    { "conv_id", convId },
+                    { "conv_found", false },
+                    { "deleted", true },
+                });
+            }
+
+            // Safety check: select conversation and refuse deletion if it is currently generating (busy)
+            ActivateElement(target.Element, hwnd, false);
+            Thread.Sleep(450);
+            if (HasStopButton(root))
+            {
+                RestoreForeground(prevHwnd);
+                return Emit(14, false, "Conversation is busy; refusing to delete", new Dictionary<string, object>
+                {
+                    { "conv_id", convId },
+                    { "conv_found", true },
+                    { "in_progress", true },
+                    { "deleted", false },
+                });
+            }
+
+            // Re-locate sidebar target rect in case list shifted
+            convs = ListSidebarConversations(root);
+            target = convs.FirstOrDefault(c => c.ConvId.Equals(convId, StringComparison.OrdinalIgnoreCase));
+            if (target == null)
+            {
+                RestoreForeground(prevHwnd);
+                return Emit(0, true, "Conversation already removed", new Dictionary<string, object>
+                {
+                    { "conv_id", convId },
+                    { "conv_found", false },
+                    { "deleted", true },
+                });
+            }
+
+            Rect wr = SafeRect(root);
+            Rect tr = target.Rect;
+            double sidebarMaxX = (!wr.IsEmpty && !double.IsInfinity(wr.Left)) ? (wr.Left + 440.0) : double.PositiveInfinity;
+
+            Func<AutomationElement> findRowActionBtn = () =>
+            {
+                var btns = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+                if (btns == null) return null;
+                AutomationElement best = null;
+                double bestDy = 999;
+                foreach (AutomationElement b in btns)
+                {
+                    Rect br = SafeRect(b);
+                    if (br.IsEmpty || double.IsInfinity(br.Left) || br.Width <= 0 || br.Height <= 0) continue;
+                    if (br.Left > sidebarMaxX) continue;
+                    if (!tr.IsEmpty && !double.IsInfinity(tr.Top))
+                    {
+                        double dy = Math.Abs((br.Top + br.Height / 2.0) - (tr.Top + tr.Height / 2.0));
+                        if (dy > 28) continue;
+                        string nm = SafeName(b);
+                        if (NameMatchesAny(nm, MoreOptionsNames) || NameMatchesAny(nm, DeleteMenuNames))
+                        {
+                            if (dy < bestDy)
+                            {
+                                bestDy = dy;
+                                best = b;
+                            }
+                        }
+                    }
+                }
+                return best;
+            };
+
+            Native.POINT origCursor;
+            bool hadOrigCursor = Native.GetCursorPos(out origCursor);
+
+            try
+            {
+                var actionBtn = findRowActionBtn();
+                if (actionBtn == null && !tr.IsEmpty && !double.IsInfinity(tr.Left) && tr.Width > 0 && tr.Height > 0)
+                {
+                    // Hover over the sidebar item to reveal the row's "More options" button
+                    EnsureWindowVisible(hwnd);
+                    int hx = (int)(tr.Left + Math.Max(20, tr.Width - 18));
+                    int hy = (int)(tr.Top + tr.Height / 2.0);
+                    Native.SetCursorPos(hx, hy);
+                    Thread.Sleep(260);
+                    actionBtn = findRowActionBtn();
+                }
+
+                bool menuOpened = false;
+                if (actionBtn != null)
+                {
+                    menuOpened = ActivateElement(actionBtn, hwnd, true);
+                    Thread.Sleep(320);
+                }
+                else if (!tr.IsEmpty && !double.IsInfinity(tr.Left) && tr.Width > 0 && tr.Height > 0)
+                {
+                    // Fallback: right-click the sidebar conversation item
+                    EnsureWindowVisible(hwnd);
+                    int rx = (int)(tr.Left + tr.Width / 2.0);
+                    int ry = (int)(tr.Top + tr.Height / 2.0);
+                    Native.SetCursorPos(rx, ry);
+                    Thread.Sleep(60);
+                    Native.mouse_event(Native.MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, UIntPtr.Zero);
+                    Native.mouse_event(Native.MOUSEEVENTF_RIGHTUP, 0, 0, 0, UIntPtr.Zero);
+                    Thread.Sleep(350);
+                    menuOpened = true;
+                }
+
+                if (menuOpened)
+                {
+                    var delItem = FindDeleteActionInMenu(root);
+                    if (delItem != null)
+                    {
+                        ActivateElement(delItem, hwnd, true);
+                        Thread.Sleep(380);
+                    }
+                }
+
+                // Handle confirmation dialog ("Delete" / "删除") if it appears
+                var swConfirm = Stopwatch.StartNew();
+                while (swConfirm.Elapsed.TotalSeconds < 2.0)
+                {
+                    var confirmBtn = FindDeleteConfirmButton(root);
+                    if (confirmBtn != null)
+                    {
+                        ActivateElement(confirmBtn, hwnd, true);
+                        Thread.Sleep(350);
+                        break;
+                    }
+                    // Maybe already deleted without confirmation
+                    var checkNow = ListSidebarConversations(root);
+                    if (!checkNow.Any(c => c.ConvId.Equals(convId, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        break;
+                    }
+                    Thread.Sleep(180);
+                }
+
+                // Verify conversation disappears from sidebar
+                bool disappeared = false;
+                var swVerify = Stopwatch.StartNew();
+                while (swVerify.Elapsed.TotalSeconds < 4.0)
+                {
+                    var afterList = ListSidebarConversations(root);
+                    if (!afterList.Any(c => c.ConvId.Equals(convId, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        disappeared = true;
+                        break;
+                    }
+                    Thread.Sleep(250);
+                }
+
+                return Emit(disappeared ? 0 : 14, disappeared, disappeared ? "Conversation deleted from sidebar" : "Failed to verify conversation deletion from sidebar", new Dictionary<string, object>
+                {
+                    { "conv_id", convId },
+                    { "conv_found", true },
+                    { "deleted", disappeared },
+                });
+            }
+            finally
+            {
+                if (hadOrigCursor)
+                {
+                    try { Native.SetCursorPos(origCursor.X, origCursor.Y); } catch { }
+                }
+                RestoreForeground(prevHwnd);
+            }
+        }
+
         private static string QuoteWinArg(string arg)
         {
             if (string.IsNullOrEmpty(arg)) return "\"\"";
@@ -1798,14 +2236,19 @@ namespace AntigravityTurbo
                 : rawPipe;
 
             var utf8NoBom = new UTF8Encoding(false);
-            var jss = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
             var selfExe = Assembly.GetExecutingAssembly().Location;
             var allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             {
                 "check", "resolve-mount", "dump", "composer-ready", "read-model",
                 "connect-folder", "prepare-pool-slot", "dispatch", "conv-status",
                 "read-response", "continue-conv", "stop-conv", "click-stop",
-                "dismiss-backup-prompt", "rename-conv", "list-sidebar", "self-test-paths"
+                "dismiss-backup-prompt", "rename-conv", "list-sidebar", "self-test-paths",
+                "user-idle-sec", "delete-conv"
+            };
+            var writeCommands = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "connect-folder", "prepare-pool-slot", "dispatch", "continue-conv",
+                "stop-conv", "click-stop", "rename-conv", "delete-conv"
             };
 
             var ps = new PipeSecurity();
@@ -1815,6 +2258,7 @@ namespace AntigravityTurbo
                 ps.AddAccessRule(new PipeAccessRule(curUser, PipeAccessRights.FullControl, AccessControlType.Allow));
             }
 
+            DaemonStopping = false;
             bool createdMutex = false;
             using (var singleInstanceMutex = new Mutex(true, "Local\\" + pipeName + ".lock", out createdMutex))
             {
@@ -1823,131 +2267,204 @@ namespace AntigravityTurbo
                     return Emit(0, true, "daemon already running", new Dictionary<string, object> { { "daemon_mode", true } });
                 }
 
-                while (true)
+                while (!DaemonStopping)
                 {
+                    NamedPipeServerStream server = null;
                     try
                     {
-                        using (var server = new NamedPipeServerStream(
+                        server = new NamedPipeServerStream(
                             pipeName,
                             PipeDirection.InOut,
-                            4,
+                            NamedPipeServerStream.MaxAllowedServerInstances,
                             PipeTransmissionMode.Byte,
-                            PipeOptions.None,
+                            PipeOptions.Asynchronous,
                             65536,
                             65536,
-                            ps))
+                            ps);
+
+                        server.WaitForConnection();
+                        if (DaemonStopping)
                         {
-                            server.WaitForConnection();
-                            using (var reader = new StreamReader(server, utf8NoBom, false, 8192, true))
-                            using (var writer = new StreamWriter(server, utf8NoBom, 8192, true) { AutoFlush = true })
+                            try { server.Dispose(); } catch { }
+                            break;
+                        }
+
+                        var clientPipe = server;
+                        server = null; // Ownership transferred to worker thread
+
+                        ThreadPool.QueueUserWorkItem(_ =>
+                        {
+                            var jss = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
+                            bool shouldExit = false;
+                            try
                             {
-                                string line = reader.ReadLine();
-                                int exitCode = 2;
-                                string stdoutPayload = "{\"ok\":false,\"code\":2,\"error\":\"invalid JSON request\"}";
-                                bool shouldExit = false;
-
-                                if (!string.IsNullOrWhiteSpace(line))
+                                using (clientPipe)
+                                using (var reader = new StreamReader(clientPipe, utf8NoBom, false, 8192, true))
+                                using (var writer = new StreamWriter(clientPipe, utf8NoBom, 8192, true) { AutoFlush = true })
                                 {
-                                    try
-                                    {
-                                        var req = jss.DeserializeObject(line) as Dictionary<string, object>;
-                                        string reqCmd = req != null && req.ContainsKey("cmd") ? Convert.ToString(req["cmd"]) ?? "" : "";
-                                        double reqTimeout = req != null && req.ContainsKey("timeout_sec") ? Convert.ToDouble(req["timeout_sec"]) : 45.0;
-                                        var reqArgs = new List<string>();
-                                        System.Collections.IList arr = (req != null && req.ContainsKey("args")) ? (req["args"] as System.Collections.IList) : null;
-                                        if (arr != null)
-                                        {
-                                            foreach (var o in arr) reqArgs.Add(Convert.ToString(o) ?? "");
-                                        }
+                                    string line = reader.ReadLine();
+                                    int exitCode = 2;
+                                    string stdoutPayload = "{\"ok\":false,\"code\":2,\"error\":\"invalid JSON request\"}";
 
-                                        if (reqCmd.Equals("ping", StringComparison.OrdinalIgnoreCase))
+                                    if (!string.IsNullOrWhiteSpace(line))
+                                    {
+                                        try
                                         {
-                                            exitCode = 0;
-                                            stdoutPayload = jss.Serialize(new Dictionary<string, object>
+                                            var req = jss.DeserializeObject(line) as Dictionary<string, object>;
+                                            string reqCmd = req != null && req.ContainsKey("cmd") ? Convert.ToString(req["cmd"]) ?? "" : "";
+                                            double reqTimeout = req != null && req.ContainsKey("timeout_sec") ? Convert.ToDouble(req["timeout_sec"]) : 45.0;
+                                            var reqArgs = new List<string>();
+                                            System.Collections.IList arr = (req != null && req.ContainsKey("args")) ? (req["args"] as System.Collections.IList) : null;
+                                            if (arr != null)
                                             {
-                                                { "ok", true },
-                                                { "code", 0 },
-                                                { "message", "pong" },
-                                                { "trusted", true },
-                                                { "gemini_installed", !string.IsNullOrEmpty(FindGeminiExe()) },
-                                                { "gemini_running", IsGeminiRunning() },
-                                                { "active_user_alias", ReadActiveAccountAlias() },
-                                                { "daemon_pid", Process.GetCurrentProcess().Id },
-                                                { "daemon_mode", true },
-                                            });
-                                        }
-                                        else if (reqCmd.Equals("shutdown", StringComparison.OrdinalIgnoreCase))
-                                        {
-                                            exitCode = 0;
-                                            stdoutPayload = "{\"ok\":true,\"code\":0,\"message\":\"shutting down\"}";
-                                            shouldExit = true;
-                                        }
-                                        else if (allowed.Contains(reqCmd))
-                                        {
-                                            var allArgs = new List<string> { reqCmd };
-                                            allArgs.AddRange(reqArgs);
-                                            var psi = new ProcessStartInfo
+                                                foreach (var o in arr) reqArgs.Add(Convert.ToString(o) ?? "");
+                                            }
+
+                                            // Fast-path probes: in-memory, zero subprocess, zero UI lock (never head-of-line blocked)
+                                            if (reqCmd.Equals("ping", StringComparison.OrdinalIgnoreCase))
                                             {
-                                                FileName = selfExe,
-                                                Arguments = string.Join(" ", allArgs.Select(QuoteWinArg)),
-                                                UseShellExecute = false,
-                                                RedirectStandardOutput = true,
-                                                RedirectStandardError = true,
-                                                CreateNoWindow = true,
-                                                StandardOutputEncoding = utf8NoBom,
-                                                StandardErrorEncoding = utf8NoBom,
-                                            };
-                                            using (var p = Process.Start(psi))
-                                            {
-                                                var outBuf = new StringBuilder();
-                                                p.OutputDataReceived += (s, ev) => { if (ev.Data != null) outBuf.AppendLine(ev.Data); };
-                                                p.ErrorDataReceived += (s, ev) => { };
-                                                p.BeginOutputReadLine();
-                                                p.BeginErrorReadLine();
-                                                int waitMs = Math.Max(2000, Math.Min((int)(reqTimeout * 1000.0), 120000));
-                                                if (!p.WaitForExit(waitMs))
+                                                double idleSec = GetUserIdleSec();
+                                                bool screenLocked = IsScreenLocked();
+                                                exitCode = 0;
+                                                stdoutPayload = jss.Serialize(new Dictionary<string, object>
                                                 {
-                                                    try { p.Kill(); } catch { }
-                                                    exitCode = 14;
-                                                    stdoutPayload = "{\"ok\":false,\"code\":14,\"error\":\"daemon subcommand timed out\"}";
+                                                    { "ok", true },
+                                                    { "code", 0 },
+                                                    { "message", "pong" },
+                                                    { "trusted", true },
+                                                    { "gemini_installed", !string.IsNullOrEmpty(FindGeminiExe()) },
+                                                    { "gemini_running", IsGeminiRunning() },
+                                                    { "active_user_alias", ReadActiveAccountAlias() },
+                                                    { "user_idle_sec", idleSec },
+                                                    { "idle_sec", idleSec },
+                                                    { "screen_locked", screenLocked },
+                                                    { "daemon_pid", Process.GetCurrentProcess().Id },
+                                                    { "daemon_mode", true },
+                                                });
+                                            }
+                                            else if (reqCmd.Equals("user-idle-sec", StringComparison.OrdinalIgnoreCase))
+                                            {
+                                                double idleSec = GetUserIdleSec();
+                                                bool screenLocked = IsScreenLocked();
+                                                exitCode = 0;
+                                                stdoutPayload = jss.Serialize(new Dictionary<string, object>
+                                                {
+                                                    { "ok", true },
+                                                    { "code", 0 },
+                                                    { "message", "ok" },
+                                                    { "idle_sec", idleSec },
+                                                    { "user_idle_sec", idleSec },
+                                                    { "screen_locked", screenLocked },
+                                                    { "daemon_mode", true },
+                                                });
+                                            }
+                                            else if (reqCmd.Equals("shutdown", StringComparison.OrdinalIgnoreCase))
+                                            {
+                                                exitCode = 0;
+                                                stdoutPayload = "{\"ok\":true,\"code\":0,\"message\":\"shutting down\"}";
+                                                shouldExit = true;
+                                                DaemonStopping = true;
+                                            }
+                                            else if (allowed.Contains(reqCmd))
+                                            {
+                                                Func<Tuple<int, string>> runSub = () =>
+                                                {
+                                                    var allArgs = new List<string> { reqCmd };
+                                                    allArgs.AddRange(reqArgs);
+                                                    var psi = new ProcessStartInfo
+                                                    {
+                                                        FileName = selfExe,
+                                                        Arguments = string.Join(" ", allArgs.Select(QuoteWinArg)),
+                                                        UseShellExecute = false,
+                                                        RedirectStandardOutput = true,
+                                                        RedirectStandardError = true,
+                                                        CreateNoWindow = true,
+                                                        StandardOutputEncoding = utf8NoBom,
+                                                        StandardErrorEncoding = utf8NoBom,
+                                                    };
+                                                    using (var p = Process.Start(psi))
+                                                    {
+                                                        var outBuf = new StringBuilder();
+                                                        p.OutputDataReceived += (s, ev) => { if (ev.Data != null) outBuf.AppendLine(ev.Data); };
+                                                        p.ErrorDataReceived += (s, ev) => { };
+                                                        p.BeginOutputReadLine();
+                                                        p.BeginErrorReadLine();
+                                                        int waitMs = Math.Max(2000, Math.Min((int)(reqTimeout * 1000.0), 120000));
+                                                        if (!p.WaitForExit(waitMs))
+                                                        {
+                                                            try { p.Kill(); } catch { }
+                                                            return Tuple.Create(14, "{\"ok\":false,\"code\":14,\"error\":\"daemon subcommand timed out\"}");
+                                                        }
+                                                        p.WaitForExit();
+                                                        return Tuple.Create(p.ExitCode, outBuf.ToString().Trim());
+                                                    }
+                                                };
+
+                                                Tuple<int, string> subRes;
+                                                if (writeCommands.Contains(reqCmd))
+                                                {
+                                                    // Serialize mutating UI actions so they don't fight over focus/sidebar,
+                                                    // while ping/user-idle-sec/read-only probes remain completely non-blocking.
+                                                    lock (UiWriteLock)
+                                                    {
+                                                        subRes = runSub();
+                                                    }
                                                 }
                                                 else
                                                 {
-                                                    p.WaitForExit();
-                                                    exitCode = p.ExitCode;
-                                                    stdoutPayload = outBuf.ToString().Trim();
+                                                    subRes = runSub();
                                                 }
+                                                exitCode = subRes.Item1;
+                                                stdoutPayload = subRes.Item2;
+                                            }
+                                            else
+                                            {
+                                                exitCode = 2;
+                                                stdoutPayload = "{\"ok\":false,\"code\":2,\"error\":\"daemon unsupported cmd\"}";
                                             }
                                         }
-                                        else
+                                        catch (Exception ex)
                                         {
-                                            exitCode = 2;
-                                            stdoutPayload = "{\"ok\":false,\"code\":2,\"error\":\"daemon unsupported cmd\"}";
+                                            exitCode = 14;
+                                            stdoutPayload = jss.Serialize(new Dictionary<string, object> { { "ok", false }, { "code", 14 }, { "error", ex.Message } });
                                         }
                                     }
-                                    catch (Exception ex)
+
+                                    var resp = jss.Serialize(new Dictionary<string, object>
                                     {
-                                        exitCode = 14;
-                                        stdoutPayload = jss.Serialize(new Dictionary<string, object> { { "ok", false }, { "code", 14 }, { "error", ex.Message } });
+                                        { "exit_code", exitCode },
+                                        { "stdout", stdoutPayload },
+                                    });
+                                    writer.WriteLine(resp);
+                                    try { clientPipe.WaitForPipeDrain(); } catch { }
+                                }
+                            }
+                            catch { }
+
+                            if (shouldExit)
+                            {
+                                // Wake the accept loop so it exits cleanly and releases the single-instance mutex
+                                try
+                                {
+                                    using (var wake = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut))
+                                    {
+                                        wake.Connect(300);
                                     }
                                 }
-
-                                var resp = jss.Serialize(new Dictionary<string, object>
-                                {
-                                    { "exit_code", exitCode },
-                                    { "stdout", stdoutPayload },
-                                });
-                                writer.WriteLine(resp);
-                                try { server.WaitForPipeDrain(); } catch { }
-                                if (shouldExit) return 0;
+                                catch { }
                             }
-                        }
+                        });
                     }
                     catch
                     {
-                        Thread.Sleep(50);
+                        if (server != null)
+                        {
+                            try { server.Dispose(); } catch { }
+                        }
+                        if (!DaemonStopping) Thread.Sleep(50);
                     }
                 }
+                return 0;
             }
         }
     }
