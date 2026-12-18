@@ -109,6 +109,13 @@ struct JSONResult: Codable {
     var ax_corrupted: Bool?
     var screen_locked: Bool?
     var stale_conv_ids: [String]?
+    var deleted: Bool?
+    var user_idle_sec: Double?
+}
+
+func getUserIdleSeconds() -> Double {
+    let sec = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
+    return sec.isFinite && sec >= 0 ? (sec * 100.0).rounded() / 100.0 : 0.0
 }
 
 func encodeJSONResult(_ res: JSONResult) -> String {
@@ -1375,7 +1382,14 @@ func withBackgroundFolderMenu<T>(
     let appeared = waitUntil(timeoutSec: kFolderMenuAppearTimeoutSec, intervalMs: kMenuPollIntervalMs) {
         guard let w = getMainWindow(axApp) else { return false }
         var menus: [AXUIElement] = []
-        axFindAll(w, maxDepth: 15, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }, out: &menus)
+        for child in axChildren(axApp) where axString(child, kAXRoleAttribute) == "AXMenu" {
+            menus.append(child)
+        }
+        axFindAll(w, maxDepth: 6, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }, out: &menus)
+        if menus.isEmpty {
+            let contentRoot = findContentContainer(w) ?? w
+            axFindAll(contentRoot, maxDepth: 6, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }, out: &menus)
+        }
         for m in menus {
             var curItems: [AXUIElement] = []
             axFindAll(m, maxDepth: 8, pred: { axString($0, kAXRoleAttribute) == "AXMenuItem" }, out: &curItems)
@@ -1393,7 +1407,7 @@ func withBackgroundFolderMenu<T>(
 
     guard appeared, let menu = foundMenu else {
         if let w = getMainWindow(axApp),
-           let staleMenu = axFind(w, maxDepth: 15, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }) {
+           let staleMenu = findStalePopupMenu(axApp, mw: w) {
             axCancel(staleMenu)
         }
         _ = sem.wait(timeout: .now() + kMenuCloseWaitSec)
@@ -1403,7 +1417,7 @@ func withBackgroundFolderMenu<T>(
     let (val, keepOpen) = handler(menu, items)
     if !keepOpen {
         if let w = getMainWindow(axApp),
-           let stillMenu = axFind(w, maxDepth: 15, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }) {
+           let stillMenu = findStalePopupMenu(axApp, mw: w) {
             axCancel(stillMenu)
         }
     }
@@ -2386,6 +2400,7 @@ if cmd == "dispatch" {
     var mountDir: String? = nil
     var prompt = ""
     var allowFolderMenu = false
+    var forceNewConv = false
     var skipPostWait = false
     var skipBackupWait = false
     var preferredConvIds: [String] = []
@@ -2408,6 +2423,10 @@ if cmd == "dispatch" {
             excludedConvIds.insert(args[i + 1])
             i += 2
         } else if args[i] == "--allow-folder-menu" {
+            allowFolderMenu = true
+            i += 1
+        } else if args[i] == "--force-new" {
+            forceNewConv = true
             allowFolderMenu = true
             i += 1
         } else if args[i] == "--skip-post-wait" {
@@ -2467,13 +2486,15 @@ if cmd == "dispatch" {
     var dispatchMode = "reuse"
     var folderMode = (resolvedMount == absDir) ? "exact" : "parent"
 
-    // 默认走纯零弹窗复用已挂载目录的空闲会话，不触发 ConnectedFolderNSMenu
-    let reuse = selectReusableMountedConversation(
-        axApp,
-        mountCanonical: resolvedMount,
-        preferredConvIds: preferredConvIds,
-        excludedConvIds: excludedConvIds
-    )
+    // 默认走纯零弹窗复用已挂载目录的空闲会话；当 --force-new 时跳过旧会话直接新建 0 轮白纸会话
+    let reuse: ReuseSelectionOutcome = forceNewConv
+        ? ReuseSelectionOutcome(ok: false, convId: nil, skippedBusyCount: 0, error: nil)
+        : selectReusableMountedConversation(
+            axApp,
+            mountCanonical: resolvedMount,
+            preferredConvIds: preferredConvIds,
+            excludedConvIds: excludedConvIds
+        )
     if reuse.ok, let cid = reuse.convId {
         selectedConvId = cid
         dispatchMode = "reuse"
@@ -3618,6 +3639,225 @@ func buildSidebarSnapshot() -> JSONResult {
     return base
 }
 
+func isDeleteMenuItem(title: String, desc: String) -> Bool {
+    let candidates = [title, desc].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    for raw in candidates where !raw.isEmpty {
+        let lower = raw.lowercased()
+        if raw == "删除" || raw == "删除对话" || raw == "删除会话" ||
+           raw.hasPrefix("删除…") || raw.hasPrefix("删除...") ||
+           lower == "delete" || lower == "delete chat" || lower == "delete conversation" ||
+           lower == "delete…" || lower == "delete..." {
+            return true
+        }
+    }
+    return false
+}
+
+func isDeleteConfirmButton(title: String, desc: String, id: String) -> Bool {
+    let candidates = [title, desc].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    for raw in candidates where !raw.isEmpty {
+        let lower = raw.lowercased()
+        if raw == "取消" || lower == "cancel" { return false }
+        if raw == "删除" || raw == "确认删除" || raw == "确定" ||
+           lower == "delete" || lower == "confirm" || lower == "delete conversation" || lower == "delete chat" {
+            return true
+        }
+    }
+    if id == "action-button-1" {
+        return candidates.contains { !$0.isEmpty && $0 != "取消" && $0.lowercased() != "cancel" }
+    }
+    return false
+}
+
+if cmd == "delete-conv" {
+    var convId = ""
+    var i = 1
+    while i < args.count {
+        if args[i] == "--conv-id", i + 1 < args.count {
+            convId = args[i + 1]
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    if !convId.hasPrefix("sidebar.conversation.") {
+        emitAndExit(JSONResult(ok: false, code: 2, error: "delete-conv 需要合法的 --conv-id（sidebar.conversation.*）", conv_id: convId, deleted: false))
+    }
+    guard let app = getGeminiApp() else {
+        emitAndExit(JSONResult(ok: false, code: 11, error: "Gemini.app 未运行，无法删除会话", conv_id: convId, deleted: false))
+    }
+    let axApp = AXUIElementCreateApplication(app.processIdentifier)
+    guard ensureSidebarVisible(axApp), getMainWindow(axApp) != nil else {
+        emitAndExit(JSONResult(ok: false, code: 11, error: "未能读取 Gemini 主窗口或侧边栏，无法删除会话", conv_id: convId, deleted: false))
+    }
+    dismissStaleDialogs(axApp)
+    let search = findSidebarConversationWithScroll(axApp, convId: convId)
+    func finishDelete(_ res: JSONResult) -> Never {
+        var out = res
+        let scrollAfter = restoreSidebarScrollPosition(axApp, scrollBefore: search.scrollBefore, didScroll: search.scrolled)
+        out.sidebar_scrolled = search.scrolled
+        out.sidebar_scroll_before = search.scrollBefore
+        out.sidebar_scroll_after = scrollAfter
+        emitAndExit(out)
+    }
+    guard let foundItem = search.item else {
+        // Already absent from sidebar — idempotent success for pool GC
+        finishDelete(JSONResult(
+            ok: true,
+            code: 0,
+            message: "侧边栏已无该会话，无需删除",
+            conv_id: convId,
+            conv_found: false,
+            deleted: true
+        ))
+    }
+    if isSidebarItemBusy(foundItem.desc) {
+        finishDelete(JSONResult(
+            ok: false,
+            code: 14,
+            error: "会话 \(convId) 正在运行中，拒绝删除",
+            conv_id: convId,
+            conv_found: true,
+            in_progress: true,
+            deleted: false
+        ))
+    }
+    let btnNow = foundItem.element
+
+    func findDeleteItemInMenu(_ menu: AXUIElement) -> AXUIElement? {
+        var items: [AXUIElement] = []
+        axFindAll(menu, maxDepth: kRenameMenuItemDepth, pred: { axString($0, kAXRoleAttribute) == "AXMenuItem" }, out: &items)
+        for it in items {
+            if isDeleteMenuItem(title: axString(it, kAXTitleAttribute), desc: axString(it, kAXDescriptionAttribute)) {
+                return it
+            }
+        }
+        return nil
+    }
+
+    func findTargetMenu() -> AXUIElement? {
+        if let parent = axParent(btnNow) {
+            for child in axChildren(parent) where axString(child, kAXRoleAttribute) == "AXMenu" {
+                let mid = axString(child, "AXIdentifier")
+                if (mid == convId || mid.isEmpty), findDeleteItemInMenu(child) != nil {
+                    return child
+                }
+            }
+        }
+        if let mw = getMainWindow(axApp) {
+            var menus: [AXUIElement] = []
+            axFindAll(findSidebarContainer(mw) ?? mw, maxDepth: 10, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }, out: &menus)
+            for m in menus {
+                if axString(m, "AXIdentifier") == convId, findDeleteItemInMenu(m) != nil {
+                    return m
+                }
+            }
+        }
+        for child in axChildren(axApp) where axString(child, kAXRoleAttribute) == "AXMenu" {
+            if findDeleteItemInMenu(child) != nil {
+                return child
+            }
+        }
+        return nil
+    }
+
+    var menu = findTargetMenu()
+    if menu == nil {
+        _ = AXUIElementPerformAction(btnNow, kAXShowMenuAction as CFString)
+        _ = waitUntil(timeoutSec: 1.5, intervalMs: 50) {
+            menu = findTargetMenu()
+            return menu != nil
+        }
+    }
+    if menu == nil, let parent = axParent(btnNow) {
+        _ = AXUIElementPerformAction(parent, kAXShowMenuAction as CFString)
+        _ = waitUntil(timeoutSec: 1.5, intervalMs: 50) {
+            menu = findTargetMenu()
+            return menu != nil
+        }
+    }
+    guard let targetMenu = menu, let delItem = findDeleteItemInMenu(targetMenu) else {
+        if let m = menu { _ = axCancel(m) }
+        finishDelete(JSONResult(
+            ok: false,
+            code: 14,
+            error: "未找到侧边栏会话「删除/Delete」菜单项，已取消不盲点",
+            conv_id: convId,
+            conv_found: true,
+            deleted: false
+        ))
+    }
+
+    let pressErr = axPress(delItem)
+    if pressErr != .success {
+        _ = axCancel(targetMenu)
+        finishDelete(JSONResult(
+            ok: false,
+            code: 14,
+            error: "点击删除菜单项失败（AXError \(pressErr.rawValue)）",
+            conv_id: convId,
+            conv_found: true,
+            deleted: false
+        ))
+    }
+
+    // Handle optional confirmation sheet/dialog (Delete / 删除) and verify conversation disappears
+    var confirmed = false
+    let gone = waitUntil(timeoutSec: 3.5, intervalMs: 80) {
+        guard let mw = getMainWindow(axApp) else { return false }
+        if !confirmed {
+            if let sheet = axFind(mw, maxDepth: 5, pred: {
+                let r = axString($0, kAXRoleAttribute)
+                return r == "AXSheet" || r == "AXDialog"
+            }) {
+                if let confirmBtn = axFind(sheet, maxDepth: 6, pred: { el in
+                    guard axString(el, kAXRoleAttribute) == "AXButton",
+                          (axBool(el, kAXEnabledAttribute) ?? true) else { return false }
+                    return isDeleteConfirmButton(
+                        title: axString(el, kAXTitleAttribute),
+                        desc: axString(el, kAXDescriptionAttribute),
+                        id: axString(el, "AXIdentifier")
+                    )
+                }) {
+                    _ = axPress(confirmBtn)
+                    confirmed = true
+                    return false
+                }
+            }
+        }
+        return !listSidebarConversations(mw).contains(where: { $0.id == convId })
+    }
+
+    if gone {
+        finishDelete(JSONResult(
+            ok: true,
+            code: 0,
+            message: "已安全删除退役会话 \(convId)",
+            conv_id: convId,
+            conv_found: true,
+            deleted: true
+        ))
+    }
+    finishDelete(JSONResult(
+        ok: false,
+        code: 14,
+        error: "已触发删除但侧边栏仍存在会话 \(convId)",
+        conv_id: convId,
+        conv_found: true,
+        deleted: false
+    ))
+}
+
+if cmd == "user-idle-sec" {
+    emitAndExit(JSONResult(
+        ok: true,
+        code: 0,
+        message: "ok",
+        screen_locked: isMacScreenLocked(),
+        user_idle_sec: getUserIdleSeconds()
+    ))
+}
+
 if cmd == "list-sidebar" {
     emitAndExit(buildSidebarSnapshot())
 }
@@ -3720,7 +3960,7 @@ if cmd == "daemon" {
     let allowedForward = Set([
         "resolve-mount", "plan-desktop-restore", "connect-folder", "prepare-pool-slot",
         "dispatch", "dismiss-backup-prompt", "conv-status", "continue-conv",
-        "stop-conv", "rename-conv", "read-model", "composer-ready", "dump"
+        "stop-conv", "rename-conv", "delete-conv", "read-model", "composer-ready", "dump"
     ])
 
     func sendAll(_ fd: Int32, _ data: Data) {
@@ -3828,7 +4068,20 @@ if cmd == "daemon" {
                         gemini_installed: FileManager.default.fileExists(atPath: kGeminiAppPath),
                         active_user_alias: resolveActiveUserAlias(),
                         daemon_pid: getpid(),
-                        daemon_mode: true
+                        daemon_mode: true,
+                        screen_locked: isMacScreenLocked(),
+                        user_idle_sec: getUserIdleSeconds()
+                    )
+                    exitCode = 0
+                    stdoutPayload = encodeJSONResult(res)
+                } else if reqCmd == "user-idle-sec" {
+                    let res = JSONResult(
+                        ok: true, code: 0,
+                        message: "ok",
+                        daemon_pid: getpid(),
+                        daemon_mode: true,
+                        screen_locked: isMacScreenLocked(),
+                        user_idle_sec: getUserIdleSeconds()
                     )
                     exitCode = 0
                     stdoutPayload = encodeJSONResult(res)
