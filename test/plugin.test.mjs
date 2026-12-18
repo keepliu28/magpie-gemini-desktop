@@ -27,6 +27,7 @@ import { detectInstalledClients, resolveMagpieMcpUrl, RULE_START, SLASH_MARKER, 
 import { buildGuidePayload, formatCliQuickstartBanner, QUICKSTART_EXAMPLES } from "../lib/quickstart.mjs"
 import { compareSemver, evaluateUpdateState, getCachedUpdateNotice, writeUpdateCache } from "../lib/updater.mjs"
 import { runSmokeTest } from "../lib/smoke.mjs"
+import { reapDeadPoolLeases, selectPoolCandidates, selectRetiredToDelete } from "../lib/pool-heal.mjs"
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, "..")
@@ -349,11 +350,13 @@ if (cmd === "resolve-mount") {
     assert.ok(syncRes.result.includes("mock verified"))
     assert.ok(existsSync(syncRes.result_path))
 
-    // 3. Structured pool-status --json
+    // 3. Structured pool-status --json (1-Task-1-Blank-Sheet: completed 1-turn slot auto-retires)
     const poolStatus = await getPoolStatus()
     assert.equal(poolStatus.pool.ok, true)
     assert.equal(poolStatus.pool.count, 1)
-    assert.equal(poolStatus.pool.idle_count, 1)
+    assert.equal(poolStatus.pool.fresh_count, 0)
+    assert.equal(poolStatus.pool.idle_count, 0)
+    assert.equal(poolStatus.pool.retired_count, 1)
     assert.equal(poolStatus.pool.busy_count, 0)
 
     // 4. Async dispatch + collectJobs
@@ -725,6 +728,39 @@ test("Claude Desktop (incl. Claude-3p) and DeepSeek Harness (~/.dsh) wire & unwi
   } finally {
     rmSync(fakeHome, { recursive: true, force: true })
   }
+})
+
+test("1-Task-1-Blank-Sheet pool selection & Retired-5 oldest-first GC", () => {
+  const mount = "/tmp/demo-mount"
+  const pool = {
+    conversations: {
+      c_fresh_0: { mount_dir: mount, user_alias: "u1", owned_by_pool: true, status: "idle", turns: 0, last_used_ts: 100, last_done: true, last_outcome: "done" },
+      c_used_1: { mount_dir: mount, user_alias: "u1", owned_by_pool: true, status: "idle", turns: 1, last_used_ts: 110, last_done: true, last_outcome: "done" },
+      c_dead_busy: { mount_dir: mount, user_alias: "u1", owned_by_pool: true, status: "busy", busy_pid: 99999999, turns: 1, last_used_ts: 120 },
+      c_ret_1: { mount_dir: mount, user_alias: "u1", owned_by_pool: true, status: "retired", turns: 1, retired_at: 10 },
+      c_ret_2: { mount_dir: mount, user_alias: "u1", owned_by_pool: true, status: "retired", turns: 1, retired_at: 20 },
+      c_ret_3: { mount_dir: mount, user_alias: "u1", owned_by_pool: true, status: "retired", turns: 1, retired_at: 30 },
+      c_ret_4: { mount_dir: mount, user_alias: "u1", owned_by_pool: true, status: "retired", turns: 1, retired_at: 40 },
+      c_ret_5: { mount_dir: mount, user_alias: "u1", owned_by_pool: true, status: "retired", turns: 1, retired_at: 50 },
+      c_ret_6: { mount_dir: mount, user_alias: "u1", owned_by_pool: true, status: "retired", turns: 1, retired_at: 60 },
+      c_ret_7: { mount_dir: mount, user_alias: "u1", owned_by_pool: true, status: "retired", turns: 1, retired_at: 70 },
+      c_user_chat: { mount_dir: mount, user_alias: "u1", owned_by_pool: false, status: "retired", turns: 5, retired_at: 1 },
+    },
+  }
+  const reaped = reapDeadPoolLeases(pool, 200)
+  assert.equal(reaped.reaped, 1)
+  assert.equal(pool.conversations.c_dead_busy.status, "retired")
+
+  const cand = selectPoolCandidates(pool, mount, "u1")
+  assert.deepEqual(cand.preferred, ["c_fresh_0"])
+  assert.ok(cand.excluded.includes("c_used_1"))
+  assert.ok(cand.excluded.includes("c_ret_1"))
+  assert.ok(cand.excluded.includes("c_dead_busy"))
+
+  // 8 pool-owned retired entries (c_ret_1..7 + c_dead_busy), maxKeep=5 -> delete 3 oldest, never touch c_user_chat
+  const toDel = selectRetiredToDelete(pool, 5)
+  assert.deepEqual(toDel, ["c_ret_1", "c_ret_2", "c_ret_3"])
+  assert.ok(!toDel.includes("c_user_chat"))
 })
 
 test("Smoke test suite runs structured checks cleanly", async () => {

@@ -25,8 +25,12 @@
 
 ---
 
-## 2. 当前版本架构与已完成的重点（v1.1.0）
+## 2. 当前版本架构与已完成的重点（v1.1.0 · 含一任务一白纸 & 极速派发架构）
 
+- **最新架构升级：一任务一白纸 + 退役超 5 自动删最老 + 极速驱动**（`lib/pool-heal.mjs`、`lib/runner.mjs`、`core/ax_helper.swift` 已同步落地，Windows 需补齐 `core/uia_helper.cs` 对等能力）：
+  - **严格一任务一白纸（`MAX_TURNS_PER_CONV = 1`）**：`selectPoolCandidates()` 只分发 0 轮空白槽位，任务结束后自动转 `status: "retired"`（写 `retired_at` 与 `owned_by_pool: true`）；池内无白纸时自动启用 `--allow-folder-menu --force-new` 现开一张 0 轮白纸，并自动剔除驱动上报的 `stale_conv_ids` 幽灵槽位。
+  - **退役超 5 自动删最老（`MAX_RETIRED_HISTORY = 5`）**：`selectRetiredToDelete()` 仅挑选 `owned_by_pool === true` 的退役池槽位，超过 5 个时按 `retired_at` 从最老的开始在用户空闲 `≥ 15s` 时通过 `delete-conv` 自动从侧边栏清理，绝不触碰用户私聊或运行中任务。
+  - **备份弹窗智能退避**：挂载目录文件数 `< 70,000` 时弹窗检查间隔退避至 30s，减少无谓 UI 树扫描。
 - **14 个 MCP 工具**（`auto`、`guide`、`smoke`、`upgrade`、`config`、`wire`、`dispatch`、`dispatch_async`、`collect`、`status`、`stats`、`heal`、`doctor`、`setup`），同时支持 Magpie HTTP 网关与独立零端口 `stdio MCP`（`bin/magpie-gemini-desktop.mjs mcp`，含 `tools/list`、`prompts/list`、`prompts/get` 与退出前 stdout flush）。
 - **5 项跨端共享路由开关**：存于 `%LOCALAPPDATA%\gemini-desktop\routing_config.json`（macOS 为 `~/.local/state/gemini-desktop/routing_config.json`），与 `antigravity-turbo` 实时互通：
   - `image`（Nano Banana 2K，默认开）
@@ -43,19 +47,21 @@
 
 ---
 
-## 3. Windows 实测清单（按顺序执行，遇兼容 Bug 直接修并补单测）
+## 3. Windows 适配与实测清单（按顺序执行，遇兼容 Bug 直接修并补单测）
 
-1. **全新/更新安装测试**：
-   - 运行 `install.ps1`（验证无 Magpie 时自动降级 `stdio MCP`、有 Magpie 时接 HTTP、PowerShell UTF-8 中文输出不乱码、弹窗/终屏 5 条示例正常）。
-2. **原生 Windows `uia_helper.cs` 编译与守护进程测试**：
-   - 运行 `node bin/magpie-gemini-desktop.mjs smoke --fix --json`，确认 built-in `.NET csc.exe` 编译通过、`FindGeminiExe()` 定位到官方 `Gemini.exe`、Named Pipe 守护进程延迟正常。
+1. **拉取最新 `origin/main` 并合并 Windows 侧已有改动**：
+   - 先 `git pull --rebase`，确保保留 Windows 已有兼容修复，同时完整合入 `lib/pool-heal.mjs`、`lib/runner.mjs`、`core/ax_helper.swift` 的一任务一白纸与退役超 5 GC 逻辑。
+2. **原生 Windows `core/uia_helper.cs` 对等升级（与 `antigravity-turbo/core/uia_helper.cs` 保持一致）**：
+   - 新增 `user-idle-sec`（Win32 `GetLastInputInfo`，同时在 `ping` 中返回 `user_idle_sec`）、`dispatch --force-new`（直接新建 0 轮白纸）、`delete-conv --conv-id <id>`（安全删除侧边栏非 `busy` 会话）与 `stale_conv_ids` 上报；
+   - 优化 UIA 树遍历范围与 Named Pipe 并发响应，消除长对话扫描卡顿与队头阻塞；
+   - 运行 `node bin/magpie-gemini-desktop.mjs smoke --fix --json` 验证内置 `.NET csc.exe` 编译、`FindGeminiExe()` 定位与低延迟守护进程。
 3. **客户端真实接线与调用测试**：
    - 核对 `wire --json` 在 Windows 上探测到的客户端（Claude Code / Claude Desktop / DSH Desktop `%APPDATA%\dsh-desktop\harness` / Codex / Cursor），确认 `claude_desktop_config.json`、`cordis.patch.yml`、`SKILL.md` 路径与反斜杠转义均合法。
    - **重启对应客户端后**实测 `/ga 帮我画个飞船` 或 `/ga 怎么用`，验证 35 秒防超时分段盾与 `collect` 续等是否零超时拿到成品图。
-4. **共享 5 开关联动测试**：
-   - 验证 `%LOCALAPPDATA%\gemini-desktop\routing_config.json` 切换开关后，`magpie-gemini-desktop` 与 `antigravity-turbo` 两端状态一致。
+4. **共享 5 开关与一任务一白纸联动测试**：
+   - 验证 `%LOCALAPPDATA%\gemini-desktop\routing_config.json` 与 `conv_pool.json` 在 `magpie-gemini-desktop` 与 `antigravity-turbo` 两端行为一致，任务完成后自动标 `retired`，退役超 5 时在空闲期自动删掉最老的一条。
 5. **真机端到端冒烟测试**：
-   - 运行 `node bin/magpie-gemini-desktop.mjs smoke --fix --live --json`，确认 6/6 全绿并真实落盘验证。
+   - 运行 `npm test` 与 `node bin/magpie-gemini-desktop.mjs smoke --fix --live --json`，确认全绿并真实落盘验证。
 
 ---
 
