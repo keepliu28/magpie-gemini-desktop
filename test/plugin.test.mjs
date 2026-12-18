@@ -81,8 +81,9 @@ test("Magpie page, icon & Stranger-Ready 6-piece contracts", () => {
   // Magpie store card avatar (magpie.icon) must match page/icon.svg
   const storeIcon = String(pkg.magpie?.icon || "")
   assert.ok(storeIcon.startsWith("data:image/svg+xml;base64,"), "pkg.magpie.icon must be an inline SVG data URI")
-  const decodedSvg = Buffer.from(storeIcon.replace("data:image/svg+xml;base64,", ""), "base64").toString("utf8")
-  assert.equal(decodedSvg, readFileSync(path.join(ROOT, pg.icon), "utf8"), "pkg.magpie.icon must stay synced with page/icon.svg")
+  const decodedSvg = Buffer.from(storeIcon.replace("data:image/svg+xml;base64,", ""), "base64").toString("utf8").replace(/\r\n/g, "\n")
+  const diskSvg = readFileSync(path.join(ROOT, pg.icon), "utf8").replace(/\r\n/g, "\n")
+  assert.equal(decodedSvg, diskSvg, "pkg.magpie.icon must stay synced with page/icon.svg")
 
   // GitHub visual assets + installers + VERSION
   assert.ok(existsSync(path.join(ROOT, "docs", "assets", "icon.png")), "missing Nano Banana docs/assets/icon.png")
