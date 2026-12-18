@@ -879,6 +879,9 @@ namespace AntigravityTurbo
                 lower.Contains("backup can\u2019t be completed") ||
                 lower.Contains("backup limit") ||
                 lower.Contains("100,000-file") ||
+                lower.Contains("failed backups") ||
+                lower.Contains("doesn't support backups") ||
+                lower.Contains("doesn\u2019t support backups") ||
                 lower.Contains("continue without a backup"))
             {
                 return true;
@@ -886,6 +889,7 @@ namespace AntigravityTurbo
             if (text.Contains("无法完成备份") ||
                 text.Contains("备份上限") ||
                 text.Contains("备份失败") ||
+                text.Contains("不支持备份") ||
                 text.Contains("不备份继续"))
             {
                 return true;

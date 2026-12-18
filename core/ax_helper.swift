@@ -1688,12 +1688,15 @@ func textIndicatesBackupLimit(_ text: String) -> Bool {
        lower.contains("backup can't be completed") ||
        lower.contains("backup limit") ||
        lower.contains("failed backups") ||
+       lower.contains("doesn't support backups") ||
+       lower.contains("doesn’t support backups") ||
        lower.contains("continue without a backup") {
         return true
     }
     if text.contains("无法完成备份") ||
        text.contains("备份上限") ||
        text.contains("备份失败") ||
+       text.contains("不支持备份") ||
        text.contains("不备份继续") {
         return true
     }
