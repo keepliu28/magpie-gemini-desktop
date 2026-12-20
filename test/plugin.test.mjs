@@ -14,8 +14,10 @@ import {
   dispatchSync,
   getPoolStatus,
   getStats,
+  isDirUnderRoots,
   parseTrailingJson,
   PKG_ROOT,
+  planBridgeAutoConnect,
   runDoctor,
   upsertJobRecord,
 } from "../lib/runtime.mjs"
@@ -28,6 +30,7 @@ import { buildGuidePayload, formatCliQuickstartBanner, QUICKSTART_EXAMPLES } fro
 import { compareSemver, evaluateUpdateState, getCachedUpdateNotice, writeUpdateCache } from "../lib/updater.mjs"
 import { runSmokeTest } from "../lib/smoke.mjs"
 import { reapDeadPoolLeases, selectPoolCandidates, selectRetiredToDelete } from "../lib/pool-heal.mjs"
+import { stripBridgeChrome } from "../lib/runner.mjs"
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, "..")
@@ -820,4 +823,69 @@ test("Zero-leak privacy scan across all repository files", () => {
     }
   }
   assert.deepEqual(leaks, [], `Privacy leaks found:\n${leaks.join("\n")}`)
+})
+
+test("Windows bridge mode auto-registers the target workspace instead of dead-ending in no_connected_folders", () => {
+  const root = path.join(os.tmpdir(), "mgd-bridge-root")
+  const child = path.join(root, "nested", "workspace")
+  const sibling = `${root}-other`
+
+  assert.equal(isDirUnderRoots(child, [root]), true)
+  assert.equal(isDirUnderRoots(root, [root]), true)
+  assert.equal(isDirUnderRoots(sibling, [root]), false, "prefix-sibling must not count as covered")
+  assert.equal(isDirUnderRoots(child, []), false)
+  assert.equal(isDirUnderRoots("", [root]), false)
+
+  // Fresh Windows profile, no root yet -> must auto-connect the existing target dir
+  const winFresh = planBridgeAutoConnect({ platform: "win32", connected: [], dir: child, dirExists: true })
+  assert.equal(winFresh.needed, true)
+  assert.equal(winFresh.target_dir, path.resolve(child))
+
+  // Already covered by a registered root -> no extra helper call
+  assert.equal(planBridgeAutoConnect({ platform: "win32", connected: [root], dir: child, dirExists: true }).needed, false)
+  // A sibling sharing the same string prefix is NOT covered
+  assert.equal(planBridgeAutoConnect({ platform: "win32", connected: [root], dir: sibling, dirExists: true }).needed, true)
+  // Missing dir / empty dir never trigger a registration
+  assert.equal(planBridgeAutoConnect({ platform: "win32", connected: [], dir: child, dirExists: false }).needed, false)
+  assert.equal(planBridgeAutoConnect({ platform: "win32", connected: [], dir: "", dirExists: true }).needed, false)
+  // macOS uses native Connected Folders -> keep the onboarding path
+  assert.equal(planBridgeAutoConnect({ platform: "darwin", connected: [], dir: child, dirExists: true }).needed, false)
+
+  const runtimeSrc = readFileSync(path.join(ROOT, "lib", "runtime.mjs"), "utf8")
+  assert.match(runtimeSrc, /planBridgeAutoConnect\(\{[\s\S]*?dir,\s*dirExists:/, "ensureReadyOrBootstrap must consult planBridgeAutoConnect")
+  assert.match(runtimeSrc, /autoConnect\.needed[\s\S]{0,200}connectFolder\(\{ dir: autoConnect\.target_dir \}\)/, "auto-connect must call connectFolder on the target dir")
+})
+
+test("Bridge-mode completion ignores Gemini Desktop UI chrome (no synthetic DONE while still generating)", () => {
+  const observedChromeOnly = [
+    "关联文件夹",
+    "允许访问以下文件夹： • D:\\work\\demo • C:\\tools\\magpie-gemini-desktop\\templates\\ga-brain",
+    "正在等待你输入",
+    "接着提问",
+    "已复制到剪贴板。部分回答内容可能只会显示在 Gemini 中",
+  ].join("\n")
+  assert.equal(stripBridgeChrome(observedChromeOnly), "", "chrome-only snapshot must not be treated as an answer")
+
+  const englishChromeOnly = [
+    "Related folders",
+    "Allow access to the following folders: • /work/demo",
+    "Awaiting your input",
+    "Ask a follow-up",
+  ].join("\n")
+  assert.equal(stripBridgeChrome(englishChromeOnly), "")
+
+  const realAnswer = [
+    "关联文件夹",
+    "正在等待你输入",
+    "状态: ok",
+    "产物:",
+    "- ./ga-out/cover.png (image/png, 2048x1152) — spring park",
+    "DONE",
+  ].join("\r\n")
+  assert.equal(stripBridgeChrome(realAnswer), "状态: ok\n产物:\n- ./ga-out/cover.png (image/png, 2048x1152) — spring park\nDONE")
+  assert.equal(stripBridgeChrome(""), "")
+  assert.equal(stripBridgeChrome(null), "")
+
+  const runnerSrc = readFileSync(path.join(ROOT, "lib", "runner.mjs"), "utf8")
+  assert.match(runnerSrc, /const respTxt = stripBridgeChrome\(rr\.data\?\.response_text\)/, "bridge poller must strip chrome before stability checks")
 })
