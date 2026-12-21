@@ -8,6 +8,7 @@ import {
   PKG_ROOT,
   runAutoHeal,
   runCacheCleaner,
+  runCleanJunk,
   runDoctor,
 } from "../lib/runtime.mjs"
 import { runGuidedOnboarding } from "../lib/onboarding.mjs"
@@ -64,7 +65,7 @@ Usage:
   magpie-gemini-desktop doctor [--compile]             Check environment & compile native macOS/Windows helper
   magpie-gemini-desktop setup [--dry-run] [--force] [--wire] [--guide]
                                                        Auto-launch macOS/Windows OS onboarding prompts (+ client wiring + 5 examples)
-  magpie-gemini-desktop status | stats | heal | clean-cache | connect
+  magpie-gemini-desktop status | stats | heal | clean [--dry-run] | clean-cache | connect
 `)
 }
 
@@ -302,6 +303,12 @@ if (cmd === "heal") {
   })
   console.log(JSON.stringify(res, null, 2))
   process.exit(0)
+}
+
+if (cmd === "clean" || cmd === "clean-junk") {
+  const res = await runCleanJunk({ dryRun: flag("--dry-run") })
+  console.log(JSON.stringify(res, null, 2))
+  process.exit(res.ok ? 0 : 1)
 }
 
 if (cmd === "clean-cache") {
