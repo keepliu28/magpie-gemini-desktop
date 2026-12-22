@@ -59,6 +59,13 @@ let kRenameMenuItemDepth = 8 // 依据: AXMenu 内部扫描 AXMenuItem 的深度
 let kRenameParentMaxHops = 3 // 依据: 从 sidebar.conversation 按钮沿 AXParent 向上找行容器与更多按钮的最大层数
 let kRenamePollIntervalMs: UInt32 = 40 // 依据: 侧栏重命名菜单与输入框轮询间隔 40ms，兼顾响应速度与 AX IPC 开销
 
+struct SidebarSnapshotEntry: Codable {
+    var id: String
+    var desc: String
+    var busy: Bool
+    var needs_attention: Bool
+}
+
 struct JSONResult: Codable {
     var ok: Bool
     var code: Int
@@ -104,6 +111,7 @@ struct JSONResult: Codable {
     var composer_ready: Bool?
     var step_timings_ms: [String: Double]?
     var sidebar_ids: [String]?
+    var sidebar_items: [SidebarSnapshotEntry]?
     var daemon_pid: Int32?
     var daemon_mode: Bool?
     var ax_corrupted: Bool?
@@ -779,13 +787,19 @@ func listSidebarConversations(_ mw: AXUIElement) -> [SidebarConvItem] {
         axString(el, kAXRoleAttribute) == "AXButton" &&
         axString(el, "AXIdentifier").hasPrefix("sidebar.conversation.")
     }, out: &buttons)
-    return buttons.map { btn in
-        SidebarConvItem(
-            id: axString(btn, "AXIdentifier"),
+    var seen = Set<String>()
+    var out: [SidebarConvItem] = []
+    for btn in buttons {
+        let cid = axString(btn, "AXIdentifier")
+        guard cid.hasPrefix("sidebar.conversation."), !seen.contains(cid) else { continue }
+        seen.insert(cid)
+        out.append(SidebarConvItem(
+            id: cid,
             desc: axString(btn, kAXDescriptionAttribute),
             element: btn
-        )
+        ))
     }
+    return out
 }
 
 func findSidebarConversationById(_ mw: AXUIElement, convId: String) -> SidebarConvItem? {
@@ -2340,7 +2354,7 @@ if cmd == "prepare-pool-slot" {
         emitAndExit(JSONResult(ok: false, code: 14, error: sent.error ?? "初始化槽位发送失败", mount_dir: bestRoot, prev_app: snapshot.prevAppName, desktop_restored: r.restored, gemini_prev_state: snapshot.geminiPrevState, restore_steps: r.steps, restore_sec: r.elapsedSec))
     }
     var newConvId = ""
-    _ = waitUntil(timeoutSec: 5.0, intervalMs: 120) {
+    _ = waitUntil(timeoutSec: 12.0, intervalMs: 120) {
         guard let w2 = getMainWindow(axApp) else { return false }
         let items = listSidebarConversations(w2)
         if let added = items.first(where: { !beforeIds.contains($0.id) }) {
@@ -2348,6 +2362,20 @@ if cmd == "prepare-pool-slot" {
             return true
         }
         return false
+    }
+    if newConvId.isEmpty {
+        emitAndExit(JSONResult(
+            ok: false,
+            code: 14,
+            error: "已发送初始化提示但 12s 内侧边栏未生成新会话 ID，停止重复建槽",
+            mount_dir: bestRoot,
+            target_dir: absDir,
+            prev_app: snapshot.prevAppName,
+            desktop_restored: r.restored,
+            gemini_prev_state: snapshot.geminiPrevState,
+            restore_steps: r.steps,
+            restore_sec: r.elapsedSec
+        ))
     }
     emitAndExit(JSONResult(
         ok: true,
@@ -2566,7 +2594,7 @@ if cmd == "dispatch" {
             ))
         }
         var newCid = ""
-        _ = waitUntil(timeoutSec: 3.0, intervalMs: 120) {
+        _ = waitUntil(timeoutSec: 12.0, intervalMs: 120) {
             guard let w2 = getMainWindow(axApp) else { return false }
             if let added = listSidebarConversations(w2).first(where: { !beforeIds.contains($0.id) }) {
                 newCid = added.id
@@ -3026,9 +3054,15 @@ if cmd == "continue-conv" {
         }
     }
 
-    // 防串话护栏：核对目录芯片与正文均含本件 mount_dir 完整路径
-    if !conversationMatchesMountDir(wCheck, mountCanonical: mountCanonical, allConnected: allConnected) ||
-       !conversationBodyHasMountPath(wCheck, mountCanonical: mountCanonical) {
+    // 防串话护栏：优先核对底部常驻目录芯片；若无同名挂载目录冲突，长对话多轮追问滚屏遮挡早期正文路径时不误杀
+    let mountBase = URL(fileURLWithPath: mountCanonical).lastPathComponent
+    let sameBaseOthers = allConnected.filter { other in
+        other != mountCanonical && URL(fileURLWithPath: other).lastPathComponent == mountBase
+    }
+    let chipMatched = hasExactFolderChip(wCheck, expectedName: mountBase)
+    let strictBodyOk = conversationMatchesMountDir(wCheck, mountCanonical: mountCanonical, allConnected: allConnected) &&
+        conversationBodyHasMountPath(wCheck, mountCanonical: mountCanonical)
+    if !(strictBodyOk || (chipMatched && sameBaseOthers.isEmpty)) {
         finishContinue(JSONResult(
             ok: false,
             code: 13,
@@ -3612,31 +3646,72 @@ func buildCheckSnapshot() -> JSONResult {
     )
 }
 
-func buildSidebarSnapshot() -> JSONResult {
+func buildSidebarSnapshot(allScroll: Bool = false) -> JSONResult {
     var base = buildCheckSnapshot()
     if !base.ok { return base }
     if isMacScreenLocked() {
         base.sidebar_ids = []
+        base.sidebar_items = []
         base.screen_locked = true
         base.ax_corrupted = false
         return base
     }
     guard let app = getGeminiApp() else {
         base.sidebar_ids = []
+        base.sidebar_items = []
         return base
     }
     let axApp = AXUIElementCreateApplication(app.processIdentifier)
     if isAXTreeCorrupted(axApp) {
         base.sidebar_ids = []
+        base.sidebar_items = []
         base.ax_corrupted = true
         return base
     }
+    if allScroll {
+        _ = ensureSidebarVisible(axApp)
+    }
     guard let mw = getMainWindow(axApp) else {
         base.sidebar_ids = []
+        base.sidebar_items = []
         return base
     }
-    let items = listSidebarConversations(mw)
-    base.sidebar_ids = items.map { $0.id }
+    var seen = Set<String>()
+    var entries: [SidebarSnapshotEntry] = []
+    func collectFromWindow(_ w: AXUIElement) {
+        for it in listSidebarConversations(w) where !it.id.isEmpty && !seen.contains(it.id) {
+            seen.insert(it.id)
+            entries.append(SidebarSnapshotEntry(
+                id: it.id,
+                desc: it.desc,
+                busy: isSidebarItemBusy(it.desc),
+                needs_attention: isSidebarItemNeedsAttention(it.desc)
+            ))
+        }
+    }
+    collectFromWindow(mw)
+    if allScroll, let origPos = readSidebarScrollPos(mw) {
+        var didScroll = false
+        var pos = 0.0
+        var steps = 0
+        while pos <= 1.0001 && steps < kSidebarMaxScrollSteps {
+            guard let wNow = getMainWindow(axApp) else { break }
+            if setSidebarScrollPos(wNow, value: min(1.0, pos)) {
+                didScroll = true
+                usleep(kSidebarScrollSettleUs)
+                if let wAfter = getMainWindow(axApp) {
+                    collectFromWindow(wAfter)
+                }
+            } else {
+                break
+            }
+            pos += kSidebarScrollStep
+            steps += 1
+        }
+        _ = restoreSidebarScrollPosition(axApp, scrollBefore: origPos, didScroll: didScroll)
+    }
+    base.sidebar_ids = entries.map { $0.id }
+    base.sidebar_items = entries
     base.ax_corrupted = false
     base.screen_locked = false
     return base
@@ -3862,7 +3937,8 @@ if cmd == "user-idle-sec" {
 }
 
 if cmd == "list-sidebar" {
-    emitAndExit(buildSidebarSnapshot())
+    let allScroll = args.contains("--all-scroll")
+    emitAndExit(buildSidebarSnapshot(allScroll: allScroll))
 }
 
 if cmd == "daemon" {
@@ -4095,11 +4171,17 @@ if cmd == "daemon" {
                     exitCode = Int32(snap.code)
                     stdoutPayload = encodeJSONResult(snap)
                 } else if reqCmd == "list-sidebar" {
-                    var snap = buildSidebarSnapshot()
-                    snap.daemon_pid = getpid()
-                    snap.daemon_mode = true
-                    exitCode = Int32(snap.code)
-                    stdoutPayload = encodeJSONResult(snap)
+                    if reqArgs.contains("--all-scroll") {
+                        (exitCode, stdoutPayload) = axWorkQueue.sync {
+                            runSelfSubcommand(["list-sidebar"] + reqArgs, timeoutSec: reqTimeout)
+                        }
+                    } else {
+                        var snap = buildSidebarSnapshot(allScroll: false)
+                        snap.daemon_pid = getpid()
+                        snap.daemon_mode = true
+                        exitCode = Int32(snap.code)
+                        stdoutPayload = encodeJSONResult(snap)
+                    }
                 } else if reqCmd == "shutdown" {
                     let respObj: [String: Any] = ["exit_code": 0, "stdout": "{\"ok\":true,\"code\":0,\"message\":\"shutting down\"}"]
                     if let rData = try? JSONSerialization.data(withJSONObject: respObj) {

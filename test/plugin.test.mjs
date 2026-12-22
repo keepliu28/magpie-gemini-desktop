@@ -29,8 +29,14 @@ import { detectInstalledClients, resolveMagpieMcpUrl, RULE_START, SLASH_MARKER, 
 import { buildGuidePayload, formatCliQuickstartBanner, QUICKSTART_EXAMPLES } from "../lib/quickstart.mjs"
 import { compareSemver, evaluateUpdateState, getCachedUpdateNotice, writeUpdateCache } from "../lib/updater.mjs"
 import { runSmokeTest } from "../lib/smoke.mjs"
-import { reapDeadPoolLeases, selectPoolCandidates, selectRetiredToDelete } from "../lib/pool-heal.mjs"
-import { stripBridgeChrome } from "../lib/runner.mjs"
+import {
+  cleanJunkConversationsNative,
+  reapDeadPoolLeases,
+  selectPoolCandidates,
+  selectRetiredToDelete,
+  TARGET_FRESH_SLOTS_PER_MOUNT,
+} from "../lib/pool-heal.mjs"
+import { smartTruncateConvTitle, stripBridgeChrome } from "../lib/runner.mjs"
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, "..")
@@ -764,6 +770,153 @@ test("1-Task-1-Blank-Sheet pool selection & Retired-5 oldest-first GC", () => {
   const toDel = selectRetiredToDelete(pool, 5)
   assert.deepEqual(toDel, ["c_ret_1", "c_ret_2", "c_ret_3"])
   assert.ok(!toDel.includes("c_user_chat"))
+
+  // Zero pre-warm default & smart tail-preserving title truncation
+  assert.equal(TARGET_FRESH_SLOTS_PER_MOUNT, 0)
+  const trunc = smartTruncateConvTitle("🔄 阶段一 | 阶段二 | 阶段三 | 阶段四 | 当前最新任务名称测试", 34)
+  assert.ok(trunc.startsWith("🔄 ") && trunc.includes("…") && trunc.includes("当前最新任务名称测试") && trunc.length <= 34)
+})
+
+test("Session-bound 1:1 reuse & cleanJunkConversationsNative protect real/bound chats while purging 0-turn junk", async () => {
+  const scratch = mkdtempSync(path.join(os.tmpdir(), "mgd-session-"))
+  const stateDir = path.join(scratch, "state")
+  const workDir = path.join(scratch, "ws")
+  mkdirSync(stateDir, { recursive: true })
+  mkdirSync(workDir, { recursive: true })
+
+  const stateFile = path.join(scratch, "mock-state.json")
+  writeFileSync(stateFile, JSON.stringify({ created: 0, continued: 0, deleted: [], renamed: {}, slowNextContinueMs: 0 }), "utf8")
+  const mockHelper = path.join(scratch, "mock-session-helper.mjs")
+  writeFileSync(
+    mockHelper,
+    `import { existsSync, readFileSync, writeFileSync } from "node:fs"
+import path from "node:path"
+const args = process.argv.slice(2)
+const cmd = args[0] || ""
+const getArg = (f) => (args.indexOf(f) >= 0 ? args[args.indexOf(f) + 1] : "")
+const readPrompt = () => {
+  const pf = getArg("--prompt-file")
+  return pf && existsSync(pf) ? readFileSync(pf, "utf8") : getArg("--prompt")
+}
+const sf = ${JSON.stringify(stateFile)}
+const st = JSON.parse(readFileSync(sf, "utf8"))
+if (cmd === "resolve-mount") {
+  const d = getArg("--dir")
+  console.log(JSON.stringify({ ok: true, folder_mode: "exact", mount_dir: d, connected_folders: [d], active_user_alias: "u1" }))
+} else if (cmd === "dispatch") {
+  st.created += 1
+  const cid = "sidebar.conversation.c_sess_" + st.created
+  const d = getArg("--dir")
+  const p = readPrompt()
+  const m = p.match(/\\.gemini-task[/\\\\]([^/\\\\\\s]+)[/\\\\]result\\.md/)
+  writeFileSync(path.join(d, ".gemini-task", m[1], "result.md"), "首轮建窗结果摘要\\nDONE\\n", "utf8")
+  writeFileSync(sf, JSON.stringify(st), "utf8")
+  console.log(JSON.stringify({ ok: true, conv_id: cid, mount_dir: d, active_user_alias: "u1" }))
+} else if (cmd === "continue-conv") {
+  const cid = getArg("--conv-id")
+  if (cid === "sidebar.conversation.c_busy_reject") {
+    console.log(JSON.stringify({ ok: true, conv_id: cid, conv_found: true, in_progress: true, continued: false, message: "still running" }))
+    process.exit(0)
+  }
+  if (st.slowNextContinueMs > 0) {
+    const waitMs = st.slowNextContinueMs
+    st.slowNextContinueMs = 0
+    await new Promise((r) => setTimeout(r, waitMs))
+  }
+  st.continued += 1
+  const d = getArg("--mount-dir")
+  const p = readPrompt()
+  const m = p.match(/\\.gemini-task[/\\\\]([^/\\\\\\s]+)[/\\\\]result\\.md/)
+  writeFileSync(path.join(d, ".gemini-task", m[1], "result.md"), "追问阶段进展摘要\\nDONE\\n", "utf8")
+  writeFileSync(sf, JSON.stringify(st), "utf8")
+  console.log(JSON.stringify({ ok: true, conv_id: cid, conv_found: true, continued: true, mount_dir: d }))
+} else if (cmd === "rename-conv") {
+  const cid = getArg("--conv-id")
+  st.renamed = st.renamed || {}
+  st.renamed[cid] = getArg("--title")
+  writeFileSync(sf, JSON.stringify(st), "utf8")
+  console.log(JSON.stringify({ ok: true, conv_id: cid, renamed: true }))
+} else if (cmd === "list-sidebar") {
+  const items = [
+    { id: "sidebar.conversation.c_junk_a", desc: "初始化后台会话槽位", busy: false, needs_attention: false },
+    { id: "sidebar.conversation.c_sess_1", desc: "初始化后台会话槽位", busy: false, needs_attention: false },
+    { id: "sidebar.conversation.c_user_real", desc: "Chinese Rock Anthem", busy: false, needs_attention: false },
+    { id: "sidebar.conversation.c_user_lab", desc: "🧪 算法实验记录", busy: false, needs_attention: false }
+  ]
+  console.log(JSON.stringify({ ok: true, sidebar_ids: items.map((x) => x.id), sidebar_items: items }))
+} else if (cmd === "conv-status") {
+  console.log(JSON.stringify({ ok: true, conv_found: true, in_progress: false, needs_attention: false }))
+} else if (cmd === "delete-conv") {
+  const cid = getArg("--conv-id")
+  st.deleted.push(cid)
+  writeFileSync(sf, JSON.stringify(st), "utf8")
+  console.log(JSON.stringify({ ok: true, conv_id: cid, deleted: true }))
+} else {
+  console.log(JSON.stringify({ ok: true }))
+}
+`,
+    "utf8"
+  )
+
+  const prevStateDir = process.env.GEMINI_APP_RUN_STATE_DIR
+  const prevHelperBin = process.env.GEMINI_APP_RUN_HELPER_BIN
+  const prevMinRollover = process.env.GEMINI_APP_ROLLOVER_MIN_ELAPSED_SEC
+  process.env.GEMINI_APP_RUN_STATE_DIR = stateDir
+  process.env.GEMINI_APP_RUN_HELPER_BIN = mockHelper
+  process.env.GEMINI_APP_ROLLOVER_MIN_ELAPSED_SEC = "0.45"
+  try {
+    const [r1, r2] = await Promise.all([
+      dispatchSync({ dir: workDir, brief_text: "Step 1", session_key: "agy:demo", label: "任务一", timeout: 2 }),
+      dispatchSync({ dir: workDir, brief_text: "Step 2", session_key: "agy:demo", label: "任务一 | 任务二", timeout: 2 }),
+    ])
+    assert.equal(r1.ok, true)
+    assert.equal(r2.ok, true)
+    assert.notEqual(r1.result_path, r2.result_path, "concurrent same-second dispatches must allocate distinct task dirs")
+    assert.equal(r1.conv_id, "sidebar.conversation.c_sess_1")
+    assert.equal(r2.conv_id, "sidebar.conversation.c_sess_1", "concurrent second task in same session must serialize onto exact same conversation")
+    const st = JSON.parse(readFileSync(stateFile, "utf8"))
+    assert.equal(st.created, 1)
+    assert.equal(st.continued, 1)
+    assert.equal(st.renamed["sidebar.conversation.c_sess_1"], "🔄 任务一 | 任务二")
+
+    // Simulate 2x latency doubling on Turn 3 -> marks rollover_needed -> Turn 4 (with NO label) must open c_sess_2, inject carryover summary, and inherit exact title "🔄 任务一 | 任务二"!
+    st.slowNextContinueMs = 560
+    writeFileSync(stateFile, JSON.stringify(st), "utf8")
+    const rSlow = await dispatchSync({ dir: workDir, brief_text: "Step 3 slow heavy turn", session_key: "agy:demo", timeout: 2 })
+    assert.equal(rSlow.ok, true)
+    assert.equal(rSlow.conv_id, "sidebar.conversation.c_sess_1")
+
+    const rRollover = await dispatchSync({ dir: workDir, brief_text: "Step 4 after rollover", session_key: "agy:demo", timeout: 2 })
+    assert.equal(rRollover.ok, true)
+    assert.equal(rRollover.conv_id, "sidebar.conversation.c_sess_2", "after >=2x latency doubling, next turn must rollover to a fresh Gemini window")
+    const rolledBrief = readFileSync(path.join(path.dirname(rRollover.result_path), "brief.md"), "utf8")
+    assert.match(rolledBrief, /【同项目前序窗口自动结转摘要】/)
+    assert.match(rolledBrief, /追问阶段进展摘要/)
+    assert.match(rolledBrief, /Step 4 after rollover/)
+    const stAfterRoll = JSON.parse(readFileSync(stateFile, "utf8"))
+    assert.equal(stAfterRoll.renamed["sidebar.conversation.c_sess_2"], "🔄 任务一 | 任务二", "new window must inherit exact synced title")
+
+    // Explicit conv_id receiving continued:false must fail immediately instead of hanging
+    const busyRej = await dispatchSync({
+      dir: workDir,
+      brief_text: "Should reject immediately",
+      conv_id: "sidebar.conversation.c_busy_reject",
+      timeout: 1,
+    })
+    assert.equal(busyRej.ok, false)
+
+    const cleanRes = await cleanJunkConversationsNative({ stateDir, helperBin: mockHelper, dryRun: false })
+    assert.equal(cleanRes.ok, true)
+    assert.deepEqual(cleanRes.deleted.map((x) => x.id), ["sidebar.conversation.c_junk_a"], "must NOT delete c_user_lab with 🧪 emoji or retired c_sess_1")
+  } finally {
+    if (prevStateDir === undefined) delete process.env.GEMINI_APP_RUN_STATE_DIR
+    else process.env.GEMINI_APP_RUN_STATE_DIR = prevStateDir
+    if (prevHelperBin === undefined) delete process.env.GEMINI_APP_RUN_HELPER_BIN
+    else process.env.GEMINI_APP_RUN_HELPER_BIN = prevHelperBin
+    if (prevMinRollover === undefined) delete process.env.GEMINI_APP_ROLLOVER_MIN_ELAPSED_SEC
+    else process.env.GEMINI_APP_ROLLOVER_MIN_ELAPSED_SEC = prevMinRollover
+    rmSync(scratch, { recursive: true, force: true })
+  }
 })
 
 test("Smoke test suite runs structured checks cleanly", async () => {
@@ -802,10 +955,10 @@ test("Zero-leak privacy scan across all repository files", () => {
   })
   const files = out.split("\0").filter(Boolean)
   const forbidden = [
-    /\/Users\/[A-Za-z0-9_-]+\//,
-    /C:\\Users\\[A-Za-z0-9_-]+\\/i,
-    /\/Volumes\/work\/antigravity/,
-    /vault-cli\.mjs/,
+    new RegExp("/Users/" + "[A-Za-z0-9_-]+/"),
+    new RegExp("C:\\\\Users\\\\" + "[A-Za-z0-9_-]+\\\\", "i"),
+    new RegExp("/Volumes/" + "work/" + "antigravity"),
+    new RegExp("vault-cli" + "\\.mjs"),
     /@gmail\.com/i,
     /ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}/,
     /AIza[0-9A-Za-z_-]{35}/,

@@ -1921,11 +1921,21 @@ namespace AntigravityTurbo
             IntPtr hwnd;
             var root = GetGeminiRootElement(out hwnd, false);
             var ids = new List<string>();
+            var items = new List<Dictionary<string, object>>();
             if (root != null)
             {
                 foreach (var item in ListSidebarConversations(root))
                 {
-                    if (!string.IsNullOrEmpty(item.ConvId)) ids.Add(item.ConvId);
+                    if (string.IsNullOrEmpty(item.ConvId)) continue;
+                    ids.Add(item.ConvId);
+                    string desc = item.Title ?? "";
+                    items.Add(new Dictionary<string, object>
+                    {
+                        { "id", item.ConvId },
+                        { "desc", desc },
+                        { "busy", false },
+                        { "needs_attention", false },
+                    });
                 }
             }
             var official = ReadOfficialConnectedFolders();
@@ -1938,6 +1948,7 @@ namespace AntigravityTurbo
                 { "gemini_running", IsGeminiRunning() },
                 { "connected_folders", all },
                 { "sidebar_ids", ids },
+                { "sidebar_items", items },
                 { "active_user_alias", ReadActiveAccountAlias() },
             });
         }
